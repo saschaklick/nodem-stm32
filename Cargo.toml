@@ -19,9 +19,6 @@ vm = ["nodem-rs/vm"]
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nodem_mode, values("rgb332", "rgb444", "rgb555", "rgb565", "rgb666", "rgb24"))'] }
 
-[patch."https://github.com/saschaklick/virtmach-rs"]
-virtmach = { path = "../virtmach-rs" }
-
 [dependencies]
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7"
@@ -32,7 +29,7 @@ log = "0.4"
 stm32f4xx-hal = { version = "0.22", features = ["stm32f411", "usb_fs"] }
 usb-device = "0.3"
 usbd-serial = "0.2"
-nodem-rs = { path = "../nodem-rs", features = ["base", "alloc", "runtime", "demo", "stencil"] }
+nodem-rs = { git = "https://github.com/saschaklick/nodem-rs", features = ["base", "alloc", "runtime", "demo", "stencil"] }
 
 [profile.release]
 opt-level = "s"

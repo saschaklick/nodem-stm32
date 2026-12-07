@@ -307,6 +307,7 @@ checksum = "8d5439c4ad607c3c23abf66de8c8bf57ba8adcd1f129e699851a6e43935d339d"
 [[package]]
 name = "nodem-rs"
 version = "0.1.2"
+source = "git+https://github.com/saschaklick/nodem-rs#14c299154a4a55e706287fc982e11d0e45054c3e"
 dependencies = [
  "bytes",
  "cfg_block",
@@ -570,6 +571,7 @@ checksum = "77439c1b53d2303b20d9459b1ade71a83c716e3f9c34f3228c00e6f185d6c002"
 [[package]]
 name = "virtmach"
 version = "0.2.3"
+source = "git+https://github.com/saschaklick/virtmach-rs#9854f2c33fc819f61116becf972392422f3d2468"
 dependencies = [
  "bytes",
  "cfg_block",
