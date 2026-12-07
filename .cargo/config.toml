@@ -1,0 +1,9 @@
+[build]
+target = "thumbv7em-none-eabihf"
+
+[target.thumbv7em-none-eabihf]
+rustflags = ["-C", "link-arg=-Tlink.x", "--cfg", "nodem_mode=\"rgb555\""]
+runner = "probe-rs run --chip STM32F411CEUx"
+
+[env]
+NODEM_ARCH = "STM32F411"

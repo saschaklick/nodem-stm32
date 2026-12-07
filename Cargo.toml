@@ -1,0 +1,45 @@
+[package]
+name = "nodem-stm32"
+version = "0.1.0"
+authors = ["saschaklick <sascha.klick@toasternet.eu>"]
+edition = "2021"
+description = "STM32F411 (Black Pill) implementation for nodem-rs, serial port only"
+license = "MIT"
+
+[[bin]]
+name = "nodem-stm32"
+test = false
+bench = false
+
+[features]
+default = ["dom", "vm"]
+dom = ["nodem-rs/dom", "nodem-rs/xml"]
+vm = ["nodem-rs/vm"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nodem_mode, values("rgb332", "rgb444", "rgb555", "rgb565", "rgb666", "rgb24"))'] }
+
+[patch."https://github.com/saschaklick/virtmach-rs"]
+virtmach = { path = "../virtmach-rs" }
+
+[dependencies]
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+critical-section = "1.2"
+embedded-alloc = "0.6"
+heapless = "0.8"
+log = "0.4"
+stm32f4xx-hal = { version = "0.22", features = ["stm32f411", "usb_fs"] }
+usb-device = "0.3"
+usbd-serial = "0.2"
+nodem-rs = { path = "../nodem-rs", features = ["base", "alloc", "runtime", "demo", "stencil"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = true
+
+[profile.dev]
+opt-level = "s"
+debug = true
