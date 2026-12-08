@@ -36,7 +36,9 @@ flash. A driver only shows nodem's framebuffer if it is mapped as a device in
 
 `#cfg` shows the stored settings and `#stat` the live state. The `tft` line of
 `#stat` is `tft,1,<w>x<h>,<frame_ms>,<period_ms>`: how long the last refresh
-took, and the time between the starts of the last two.
+that drew anything took, and the time between the starts of the last two. The
+TFT only sends the rows of the framebuffer that changed, so on a static screen
+these stay at the last values.
 
 ## Debugging
 With a debug probe attached (`probe-rs run`) a `#reset` leaves the chip halted

@@ -172,6 +172,23 @@ impl Global {
         pixel_rgb(&self.display_buffer, i)
     }
 
+    /// A hash of the bytes framebuffer row `y` lives in (a row may share its
+    /// first/last byte with its neighbours at less than 8 bits per pixel).
+    pub fn display_row_hash(&self, y: usize) -> u64 {
+        let bits = self.nodem_config.width as usize * self.nodem_config.bits_per_pixel as usize;
+        let (start, end) = (y * bits / 8, ((y + 1) * bits).div_ceil(8));
+        let row = self.display_buffer.get(start..end.min(self.display_buffer.len())).unwrap_or(&[]);
+        let mut chunks = row.chunks_exact(4);
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for c in &mut chunks {
+            h = (h ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        for &b in chunks.remainder() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
     /// Like `display_rgb`, but as RGB565 (`BLACK`, 0, outside the
     /// framebuffer), converted straight from the framebuffer's format.
     #[inline]

@@ -651,7 +651,7 @@ fn backlight_set(percent: u8) {
 // --- the output task --------------------------------------------------------
 
 /// Minimum time between two refreshes of the panel.
-const MIN_FRAME_INTERVAL_MS: u32 = 20;
+const MIN_FRAME_INTERVAL_MS: u32 = 0;
 /// Size of each of the two render bands, in bytes.
 const BAND_BYTES: usize = 4096;
 
@@ -665,6 +665,11 @@ struct Display {
     /// is black and stays so until the part changes (then everything is
     /// redrawn).
     last_rect: Option<Rect>,
+    /// The mapping `last_rect` and `row_hashes` were drawn with.
+    last_key: Option<[i32; 10]>,
+    /// Hash of each framebuffer row as last drawn, to draw only the rows
+    /// that changed.
+    row_hashes: Vec<u64>,
     /// Framebuffer column / row (or -1) of each column / row of the view.
     xmap: Vec<i16>,
     ymap: Vec<i16>,
@@ -681,6 +686,8 @@ impl Display {
             next_pass_at: 0,
             last_start: None,
             last_rect: None,
+            last_key: None,
+            row_hashes: Vec::new(),
             xmap: Vec::new(),
             ymap: Vec::new(),
             bands: vec![0u8; 2 * BAND_BYTES].into_boxed_slice(),
@@ -719,24 +726,23 @@ impl Display {
         command(DISPOFF, &[]);
     }
 
-    /// Renders the part of the frame that can show content and sends it, band
-    /// by band, one band's DMA overlapping the next one's rendering. The
-    /// rest of the panel is black; it is redrawn only when the part changes.
-    fn refresh(&mut self, g: &Global) {
+    /// Draws what changed since the last refresh; returns whether it drew
+    /// anything. Only the part of the panel that can show the framebuffer is
+    /// ever drawn (the rest is black, redrawn in full only when that part
+    /// changes), and once that is on the panel only the rows of the
+    /// framebuffer that changed are sent again.
+    fn refresh(&mut self, g: &Global) -> bool {
         let c = self.config;
         let (w, h) = (c.width as usize, c.height as usize);
         let view = c.view(g);
 
         let full = Rect { x0: 0, y0: 0, x1: w, y1: h };
-        let content = match (c.flags.test, view.content_rect()) {
-            (false, Some(r)) => c.panel_rect(r),
-            _ => full,
-        };
-        let rect = if self.last_rect == Some(content) { content } else { full };
-        self.last_rect = Some(content);
+        let vrect = if c.flags.test { None } else { view.content_rect() };
+        let content = vrect.map_or(full, |r| c.panel_rect(r));
+        let key = view.map_key();
+        let fast = view.is_mapped() && !c.flags.test;
 
         // Per column and row of the view: which framebuffer one it shows.
-        let fast = view.is_mapped() && !c.flags.test;
         let mut xmap = core::mem::take(&mut self.xmap);
         let mut ymap = core::mem::take(&mut self.ymap);
         if fast {
@@ -753,6 +759,54 @@ impl Display {
             table(&mut ymap, vh, fh, &|d| view.map_y(d));
         }
 
+        // The framebuffer rows that differ from what is on the panel.
+        let fh = g.nodem_config.height as usize;
+        let hashes: Vec<u64> = if fast { (0..fh).map(|y| g.display_row_hash(y)).collect() } else { Vec::new() };
+        let redraw_all = !fast
+            || self.last_rect != Some(content)
+            || self.last_key != Some(key)
+            || self.row_hashes.len() != hashes.len();
+
+        let mut drawn = false;
+        if redraw_all {
+            self.send_rect(g, &view, fast, &xmap, &ymap, if fast { full } else { content });
+            drawn = true;
+        } else if let Some((cx0, cy0, cx1, cy1)) = vrect {
+            // Runs of consecutive changed framebuffer rows -> panel rectangles.
+            let mut fy = 0;
+            while fy < fh {
+                if hashes[fy] == self.row_hashes[fy] {
+                    fy += 1;
+                    continue;
+                }
+                let start = fy;
+                while fy < fh && hashes[fy] != self.row_hashes[fy] {
+                    fy += 1;
+                }
+                let lo = view.y_span(start as i32).0.max(cy0 as i32);
+                let hi = view.y_span(fy as i32 - 1).1.min(cy1 as i32);
+                if lo < hi {
+                    let r = c.panel_rect((cx0, lo as usize, cx1, hi as usize));
+                    self.send_rect(g, &view, fast, &xmap, &ymap, r);
+                    drawn = true;
+                }
+            }
+        }
+
+        self.last_rect = Some(content);
+        self.last_key = Some(key);
+        self.row_hashes = hashes;
+        self.xmap = xmap;
+        self.ymap = ymap;
+        drawn
+    }
+
+    /// Renders panel rectangle `rect` and sends it, band by band, one band's
+    /// DMA overlapping the next one's rendering. On a refresh that has to
+    /// redraw everything `rect` is the whole panel, or just the content area
+    /// when drawn the slow way (an unmapped or test pattern frame).
+    fn send_rect(&mut self, g: &Global, view: &DriverView, fast: bool, xmap: &[i16], ymap: &[i16], rect: Rect) {
+        let c = self.config;
         let (off_x, off_y) = c.chip.ram_offset(c.width, c.height);
         let (col, row) = (off_x + c.x + rect.x0 as u16, off_y + c.y + rect.y0 as u16);
         let (col_end, row_end) = (off_x + c.x + rect.x1 as u16 - 1, off_y + c.y + rect.y1 as u16 - 1);
@@ -779,12 +833,12 @@ impl Display {
             let rows = rows_per_band.min(rect.y1 - y);
             let band = &mut bands[cur][..rows * rw * 2];
             if fast {
-                c.render_fast(g, &xmap, &ymap, rect, y, rows, band);
+                c.render_fast(g, xmap, ymap, rect, y, rows, band);
             } else {
                 let mut i = 0;
                 for py in y..y + rows {
                     for px in rect.x0..rect.x1 {
-                        let [hi, lo] = c.pixel(&view, px, py).to_be_bytes();
+                        let [hi, lo] = c.pixel(view, px, py).to_be_bytes();
                         band[i] = hi;
                         band[i + 1] = lo;
                         i += 2;
@@ -798,8 +852,6 @@ impl Display {
         }
         dma_wait();
         regs::gpio_write(PIN_CS.0, PIN_CS.1, true);
-        self.xmap = xmap;
-        self.ymap = ymap;
     }
 }
 
@@ -830,14 +882,15 @@ impl Tft {
             g.display_buffer_dirty[DISPLAY_BUFFER_TFT] = false;
             d.force = false;
             let start = clock::millis();
-            d.refresh(g);
-            let end = clock::millis();
-            g.tft_status.frame_ms = end.wrapping_sub(start);
-            if let Some(last) = d.last_start {
-                g.tft_status.period_ms = start.wrapping_sub(last);
+            if d.refresh(g) {
+                let end = clock::millis();
+                g.tft_status.frame_ms = end.wrapping_sub(start);
+                if let Some(last) = d.last_start {
+                    g.tft_status.period_ms = start.wrapping_sub(last);
+                }
+                d.last_start = Some(start);
+                d.next_pass_at = end.wrapping_add(MIN_FRAME_INTERVAL_MS);
             }
-            d.last_start = Some(start);
-            d.next_pass_at = end.wrapping_add(MIN_FRAME_INTERVAL_MS);
         }
     }
 }

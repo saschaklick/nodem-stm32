@@ -175,6 +175,23 @@ impl<'a> DriverView<'a> {
         Some((x0, y0, x1, y1))
     }
 
+    /// The view rows (end exclusive, unclipped) that show framebuffer row `fy`.
+    pub fn y_span(&self, fy: i32) -> (i32, i32) {
+        let lo = self.ay.margin + (fy - self.ay.shift) * self.ay.scale;
+        (lo, lo + self.ay.scale)
+    }
+
+    /// Everything the view's mapping of the framebuffer depends on; when it
+    /// differs from last time, so does where each framebuffer pixel shows.
+    pub fn map_key(&self) -> [i32; 10] {
+        [
+            self.ax.margin, self.ax.scale, self.ax.shift,
+            self.ay.margin, self.ay.scale, self.ay.shift,
+            self.width as i32, self.height as i32,
+            self.g.nodem_config.width as i32, self.g.nodem_config.height as i32,
+        ]
+    }
+
     /// Whether this driver has a device mapping, i.e. shows nodem's
     /// framebuffer rather than `fallback_pixel`'s frame.
     pub fn is_mapped(&self) -> bool {
