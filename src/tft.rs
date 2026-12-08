@@ -26,10 +26,11 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::clock;
 use crate::driver::{DriverKind, DriverView};
-use crate::global::{Global, DISPLAY_BUFFER_TFT};
+use crate::global::{Global, Rgb, DISPLAY_BUFFER_TFT};
 use crate::regs::{self, rd, wr};
 use crate::store;
 
@@ -391,9 +392,47 @@ impl TftConfig {
             let (rw, rh) = self.rotated_size();
             return test_pattern(rx, ry, rw, rh);
         }
-        match view.rgb(rx, ry) {
-            Some((r, g, b)) => ((r as u16 & 0xF8) << 8) | ((g as u16 & 0xFC) << 3) | (b as u16 >> 3),
-            None => 0,
+        view.rgb(rx, ry).map_or(0, rgb565)
+    }
+
+    /// The panel rectangle showing the view rectangle `r` (see
+    /// `DriverView::content_rect`), after `rotation`.
+    fn panel_rect(&self, r: (usize, usize, usize, usize)) -> Rect {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (x0, y0, x1, y1) = r;
+        match self.rotation {
+            90 => Rect { x0: w - y1, y0: x0, x1: w - y0, y1: x1 },
+            180 => Rect { x0: w - x1, y0: h - y1, x1: w - x0, y1: h - y0 },
+            270 => Rect { x0: y0, y0: h - x1, x1: y1, y1: h - x0 },
+            _ => Rect { x0, y0, x1, y1 },
+        }
+    }
+
+    /// Renders `rows` rows from panel row `y`, columns `rect.x0..rect.x1`,
+    /// into `band` as big endian RGB565, from the framebuffer through the
+    /// tables of `Display::refresh` - no per pixel mapping, just lookups.
+    #[allow(clippy::too_many_arguments)]
+    fn render_fast(&self, g: &Global, xmap: &[i16], ymap: &[i16], rect: Rect, y: usize, rows: usize, band: &mut [u8]) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut i = 0;
+        macro_rules! pixels {
+            ($row:ident, $col:ident, $fx:expr, $fy:expr) => {
+                for $row in y..y + rows {
+                    for $col in rect.x0..rect.x1 {
+                        let (fx, fy) = ($fx, $fy);
+                        let v = if fx < 0 || fy < 0 { 0 } else { rgb565(g.display_rgb(fx as i32, fy as i32)) };
+                        band[i] = (v >> 8) as u8;
+                        band[i + 1] = v as u8;
+                        i += 2;
+                    }
+                }
+            };
+        }
+        match self.rotation {
+            90 => pixels!(py, px, xmap[py], ymap[w - 1 - px]),
+            180 => pixels!(py, px, xmap[w - 1 - px], ymap[h - 1 - py]),
+            270 => pixels!(py, px, xmap[h - 1 - py], ymap[px]),
+            _ => pixels!(py, px, xmap[px], ymap[py]),
         }
     }
 
@@ -406,6 +445,20 @@ impl TftConfig {
         }
         m
     }
+}
+
+/// A rectangle of the panel, end exclusive.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Rect {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+#[inline(always)]
+fn rgb565((r, g, b): Rgb) -> u16 {
+    ((r as u16 & 0xF8) << 8) | ((g as u16 & 0xFC) << 3) | (b as u16 >> 3)
 }
 
 /// The bring-up test pattern, RGB565: eight colour bars over the top 3/4, a
@@ -606,6 +659,15 @@ struct Display {
     config: TftConfig,
     force: bool,
     next_pass_at: u32,
+    /// When the last refresh started.
+    last_start: Option<u32>,
+    /// The part of the panel the last refresh covered. Anything outside it
+    /// is black and stays so until the part changes (then everything is
+    /// redrawn).
+    last_rect: Option<Rect>,
+    /// Framebuffer column / row (or -1) of each column / row of the view.
+    xmap: Vec<i16>,
+    ymap: Vec<i16>,
     /// Two bands of `BAND_BYTES`: one sent while the other is rendered.
     bands: Box<[u8]>,
 }
@@ -617,6 +679,10 @@ impl Display {
             config,
             force: true,
             next_pass_at: 0,
+            last_start: None,
+            last_rect: None,
+            xmap: Vec::new(),
+            ymap: Vec::new(),
             bands: vec![0u8; 2 * BAND_BYTES].into_boxed_slice(),
         };
         d.init();
@@ -653,14 +719,43 @@ impl Display {
         command(DISPOFF, &[]);
     }
 
-    /// Renders the whole frame and sends it, band by band, and one band's
-    /// DMA overlapping the next one's rendering.
+    /// Renders the part of the frame that can show content and sends it, band
+    /// by band, one band's DMA overlapping the next one's rendering. The
+    /// rest of the panel is black; it is redrawn only when the part changes.
     fn refresh(&mut self, g: &Global) {
         let c = self.config;
         let (w, h) = (c.width as usize, c.height as usize);
+        let view = c.view(g);
+
+        let full = Rect { x0: 0, y0: 0, x1: w, y1: h };
+        let content = match (c.flags.test, view.content_rect()) {
+            (false, Some(r)) => c.panel_rect(r),
+            _ => full,
+        };
+        let rect = if self.last_rect == Some(content) { content } else { full };
+        self.last_rect = Some(content);
+
+        // Per column and row of the view: which framebuffer one it shows.
+        let fast = view.is_mapped() && !c.flags.test;
+        let mut xmap = core::mem::take(&mut self.xmap);
+        let mut ymap = core::mem::take(&mut self.ymap);
+        if fast {
+            let (vw, vh) = c.rotated_size();
+            let (fw, fh) = (g.nodem_config.width as i32, g.nodem_config.height as i32);
+            let table = |map: &mut Vec<i16>, n: usize, size: i32, f: &dyn Fn(usize) -> i32| {
+                map.clear();
+                map.extend((0..n).map(|d| {
+                    let v = f(d);
+                    if (0..size).contains(&v) { v as i16 } else { -1 }
+                }));
+            };
+            table(&mut xmap, vw, fw, &|d| view.map_x(d));
+            table(&mut ymap, vh, fh, &|d| view.map_y(d));
+        }
+
         let (off_x, off_y) = c.chip.ram_offset(c.width, c.height);
-        let (col, row) = (off_x + c.x, off_y + c.y);
-        let (col_end, row_end) = (col + c.width - 1, row + c.height - 1);
+        let (col, row) = (off_x + c.x + rect.x0 as u16, off_y + c.y + rect.y0 as u16);
+        let (col_end, row_end) = (off_x + c.x + rect.x1 as u16 - 1, off_y + c.y + rect.y1 as u16 - 1);
         command(CASET, &[(col >> 8) as u8, col as u8, (col_end >> 8) as u8, col_end as u8]);
         command(RASET, &[(row >> 8) as u8, row as u8, (row_end >> 8) as u8, row_end as u8]);
 
@@ -673,23 +768,27 @@ impl Display {
         regs::gpio_write(PIN_DC.0, PIN_DC.1, true);
         settle();
 
-        let view = c.view(g);
-        let rows_per_band = (BAND_BYTES / (w * 2)).max(1);
+        let rw = rect.x1 - rect.x0;
+        let rows_per_band = (BAND_BYTES / (rw * 2)).max(1);
         let (first, second) = self.bands.split_at_mut(BAND_BYTES);
         let bands = [first, second];
 
-        let mut y = 0;
+        let mut y = rect.y0;
         let mut cur = 0;
-        while y < h {
-            let rows = rows_per_band.min(h - y);
-            let band = &mut bands[cur][..rows * w * 2];
-            let mut i = 0;
-            for py in y..y + rows {
-                for px in 0..w {
-                    let [hi, lo] = c.pixel(&view, px, py).to_be_bytes();
-                    band[i] = hi;
-                    band[i + 1] = lo;
-                    i += 2;
+        while y < rect.y1 {
+            let rows = rows_per_band.min(rect.y1 - y);
+            let band = &mut bands[cur][..rows * rw * 2];
+            if fast {
+                c.render_fast(g, &xmap, &ymap, rect, y, rows, band);
+            } else {
+                let mut i = 0;
+                for py in y..y + rows {
+                    for px in rect.x0..rect.x1 {
+                        let [hi, lo] = c.pixel(&view, px, py).to_be_bytes();
+                        band[i] = hi;
+                        band[i + 1] = lo;
+                        i += 2;
+                    }
                 }
             }
             dma_wait(); // the previous band, sent while this one was rendered
@@ -699,6 +798,8 @@ impl Display {
         }
         dma_wait();
         regs::gpio_write(PIN_CS.0, PIN_CS.1, true);
+        self.xmap = xmap;
+        self.ymap = ymap;
     }
 }
 
@@ -728,8 +829,15 @@ impl Tft {
         if (dirty || d.force) && clock::reached(d.next_pass_at) {
             g.display_buffer_dirty[DISPLAY_BUFFER_TFT] = false;
             d.force = false;
+            let start = clock::millis();
             d.refresh(g);
-            d.next_pass_at = clock::millis().wrapping_add(MIN_FRAME_INTERVAL_MS);
+            let end = clock::millis();
+            g.tft_status.frame_ms = end.wrapping_sub(start);
+            if let Some(last) = d.last_start {
+                g.tft_status.period_ms = start.wrapping_sub(last);
+            }
+            d.last_start = Some(start);
+            d.next_pass_at = end.wrapping_add(MIN_FRAME_INTERVAL_MS);
         }
     }
 }

@@ -69,8 +69,19 @@ impl fmt::Display for SysStatus {
     }
 }
 
+/// What the TFT driver reports, for "#stat".
+#[derive(Clone, Copy, Default)]
+pub struct TftStatus {
+    /// Duration of the last refresh (rendering + sending), in ms.
+    pub frame_ms: u32,
+    /// Time from the start of the last refresh to the start of the one
+    /// before it, in ms.
+    pub period_ms: u32,
+}
+
 pub struct Global {
     pub oled_status: OledStatus,
+    pub tft_status: TftStatus,
     /// The nodem DOM framebuffer, in the pixel format `nodem_mode` selects.
     /// `runtime`'s `Surface` draws into it.
     pub display_buffer: Box<[u8]>,
@@ -105,6 +116,7 @@ impl Global {
 
         Box::new(Self {
             oled_status: OledStatus::new(),
+            tft_status: TftStatus::default(),
             display_buffer,
             nodem_config,
             display_buffer_dirty: [false; DISPLAY_BUFFER_CONSUMERS],

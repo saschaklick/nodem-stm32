@@ -148,6 +148,33 @@ impl<'a> DriverView<'a> {
         self.rgb(x, y).is_some()
     }
 
+    /// The framebuffer column `x` of the view shows, as `pixel` would
+    /// resolve it (outside `0..width` of the framebuffer if it shows none).
+    pub fn map_x(&self, x: usize) -> i32 {
+        self.ax.map(x)
+    }
+
+    /// Like `map_x`, for rows.
+    pub fn map_y(&self, y: usize) -> i32 {
+        self.ay.map(y)
+    }
+
+    /// The rectangle `(x0, y0, x1, y1)` (end exclusive) of the view's pixels
+    /// that can show the framebuffer; everything else is off. `None` if
+    /// there is no device mapping (the fallback frame spans the whole view)
+    /// or the framebuffer is wholly outside it.
+    pub fn content_rect(&self) -> Option<(usize, usize, usize, usize)> {
+        self.mapping?;
+        let span = |axis: &Axis, fb: u16, size: usize| {
+            let lo = (axis.margin - axis.shift * axis.scale).max(0);
+            let hi = (axis.margin + (fb as i32 - axis.shift) * axis.scale).min(size as i32);
+            (lo < hi).then_some((lo as usize, hi as usize))
+        };
+        let (x0, x1) = span(&self.ax, self.g.nodem_config.width, self.width)?;
+        let (y0, y1) = span(&self.ay, self.g.nodem_config.height, self.height)?;
+        Some((x0, y0, x1, y1))
+    }
+
     /// Whether this driver has a device mapping, i.e. shows nodem's
     /// framebuffer rather than `fallback_pixel`'s frame.
     pub fn is_mapped(&self) -> bool {

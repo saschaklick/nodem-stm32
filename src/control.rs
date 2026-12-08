@@ -15,7 +15,7 @@ use alloc::string::String;
 use nodem_rs::control::{Control, ControlMode, IControl, IControlLoader, LoaderRet};
 use nodem_rs::media::Media;
 
-use crate::global::{Global, OledConnectionStatus, OledStatus};
+use crate::global::{Global, OledConnectionStatus, OledStatus, TftStatus};
 use crate::iled::{self, IledConfig};
 use crate::nodem::{self, NodemConfig};
 use crate::oled::{self, OledConfig};
@@ -48,6 +48,7 @@ pub struct CommandListener {
     oled_status: OledStatus,
     live_oled_config: Option<OledConfig>,
     live_tft_config: Option<TftConfig>,
+    tft_status: TftStatus,
     live_iled_config: Option<IledConfig>,
     free_heap: usize,
     pkg_size: usize,
@@ -77,6 +78,7 @@ impl CommandListener {
             oled_status: OledStatus::new(),
             live_oled_config: None,
             live_tft_config: None,
+            tft_status: TftStatus::default(),
             live_iled_config: None,
             free_heap: 0,
             pkg_size: 0,
@@ -125,6 +127,7 @@ impl CommandListener {
         self.oled_status = g.oled_status.clone();
         self.live_oled_config = g.oled_config;
         self.live_tft_config = g.tft_config;
+        self.tft_status = g.tft_status;
         self.live_iled_config = g.iled_config;
         self.pkg_size = g.pkg_size;
         self.pkg_meta = if g.pkg_size > 0 {
@@ -301,7 +304,7 @@ impl IControl for CommandListener {
                     None => write!(res, "oled,0,,\r\n"),
                 };
                 let _ = match self.live_tft_config {
-                    Some(t) => write!(res, "tft,1,{}x{}\r\n", t.width, t.height),
+                    Some(t) => write!(res, "tft,1,{}x{},{},{}\r\n", t.width, t.height, self.tft_status.frame_ms, self.tft_status.period_ms),
                     None => write!(res, "tft,0,\r\n"),
                 };
                 let _ = match self.live_iled_config {
