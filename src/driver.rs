@@ -175,6 +175,11 @@ impl<'a> DriverView<'a> {
         Some((x0, y0, x1, y1))
     }
 
+    /// `(margin, scale, shift)` of the x and y axis, see `Axis`.
+    pub fn axes(&self) -> [(i32, i32, i32); 2] {
+        [(self.ax.margin, self.ax.scale, self.ax.shift), (self.ay.margin, self.ay.scale, self.ay.shift)]
+    }
+
     /// The view rows (end exclusive, unclipped) that show framebuffer row `fy`.
     pub fn y_span(&self, fy: i32) -> (i32, i32) {
         let lo = self.ay.margin + (fy - self.ay.shift) * self.ay.scale;

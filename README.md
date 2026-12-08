@@ -35,8 +35,12 @@ flash. A driver only shows nodem's framebuffer if it is mapped as a device in
 | `w`:`h` | the panel's own (portrait) size: st7735 128x160, 128x128, 80x160; st7789 240x240, 240x320, 135x240, 170x320; ili9341 240x320; st7796 320x480 |
 | `x`:`y` | shift of the picture in the controller's RAM, on top of the chip's usual offset for that size (e.g. `2:1` for a green tab ST7735) |
 | `rotation` | 0, 90, 180 or 270 degrees clockwise (default 0); 90/270 give landscape |
-| `flags` | any of `i` toggle inversion, `b` toggle red/blue order, `x` / `y` mirror, `t` test pattern; empty for none |
+| `flags` | any of `i` toggle inversion, `b` toggle red/blue order, `x` / `y` mirror, `f` smooth (bilinear) scaling, `t` test pattern; empty for none |
 | `brightness` | backlight 0-100 percent (default 100) |
+
+`f` blends the framebuffer pixels where the `#nodem` mapping scales it up
+(`tft:0:0:2:2`) instead of repeating them; text gets softer, and it is slower
+than the default. Off by default.
 
 Examples: `#tft,st7789:240:320:0:0:90`, `#tft,st7735:128:160:0:0:90:b:60`. Wrong
 colours are nearly always `i` and/or `b`.

@@ -254,6 +254,9 @@ pub struct TftFlags {
     /// `t`: show a test pattern (colour bars, a white border, a red square
     /// in the top left corner) instead of nodem's output.
     pub test: bool,
+    /// `f`: smooth (bilinear) scaling of the framebuffer instead of
+    /// repeating pixels, where the mapping scales it up.
+    pub smooth: bool,
 }
 
 impl TftFlags {
@@ -266,6 +269,7 @@ impl TftFlags {
                 'x' => &mut f.mirror_x,
                 'y' => &mut f.mirror_y,
                 't' => &mut f.test,
+                'f' => &mut f.smooth,
                 _ => return Err(()),
             };
             if core::mem::replace(flag, true) {
@@ -277,7 +281,7 @@ impl TftFlags {
 
     fn to_str(self) -> String {
         let mut s = String::new();
-        for (on, c) in [(self.invert, 'i'), (self.bgr, 'b'), (self.mirror_x, 'x'), (self.mirror_y, 'y'), (self.test, 't')] {
+        for (on, c) in [(self.invert, 'i'), (self.bgr, 'b'), (self.mirror_x, 'x'), (self.mirror_y, 'y'), (self.test, 't'), (self.smooth, 'f')] {
             if on {
                 s.push(c);
             }
@@ -435,6 +439,59 @@ impl TftConfig {
         }
     }
 
+    /// Like `render_fast`, but smoothing: for each panel row the framebuffer
+    /// is first blended along the axis that stays fixed on it into `line`
+    /// (one entry per framebuffer pixel along the other), and the output
+    /// pixels are then blended out of `line`.
+    #[allow(clippy::too_many_arguments)]
+    fn render_smooth(&self, g: &Global, maps: &mut Maps, rect: Rect, y: usize, rows: usize, band: &mut [u8]) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (fw, fh) = (g.nodem_config.width as usize, g.nodem_config.height as usize);
+        let transposed = self.rotation % 180 == 90;
+        let Maps { xtap, ytap, line, .. } = maps;
+        let n = if transposed { fh } else { fw };
+        line.resize(n, 0);
+
+        let mut i = 0;
+        for py in y..y + rows {
+            // The tap of the fixed axis, and of the axis along the row.
+            let (fixed, along): (Tap, &dyn Fn(usize) -> Tap) = match self.rotation {
+                90 => (xtap[py], &|px| ytap[w - 1 - px]),
+                180 => (ytap[h - 1 - py], &|px| xtap[w - 1 - px]),
+                270 => (xtap[h - 1 - py], &|px| ytap[px]),
+                _ => (ytap[py], &|px| xtap[px]),
+            };
+            if fixed.i0 < 0 {
+                band[i..i + (rect.x1 - rect.x0) * 2].fill(0);
+                i += (rect.x1 - rect.x0) * 2;
+                continue;
+            }
+            let (a0, a1, wa) = (fixed.i0 as i32, fixed.i1 as i32, fixed.w as u32);
+            for (k, v) in line.iter_mut().enumerate() {
+                let k = k as i32;
+                let (p0, p1) = if transposed {
+                    (g.display_rgb565(a0, k), g.display_rgb565(a1, k))
+                } else {
+                    (g.display_rgb565(k, a0), g.display_rgb565(k, a1))
+                };
+                *v = if wa == 0 { p0 } else { blend565(p0, p1, wa) };
+            }
+            for px in rect.x0..rect.x1 {
+                let t = along(px);
+                let v = if t.i0 < 0 {
+                    0
+                } else if t.w == 0 {
+                    line[t.i0 as usize]
+                } else {
+                    blend565(line[t.i0 as usize], line[t.i1 as usize], t.w as u32)
+                };
+                band[i] = (v >> 8) as u8;
+                band[i + 1] = v as u8;
+                i += 2;
+            }
+        }
+    }
+
     fn madctl(&self) -> u8 {
         let mut m = self.chip.madctl();
         for (on, bit) in [(self.flags.bgr, MADCTL_BGR), (self.flags.mirror_x, MADCTL_MX), (self.flags.mirror_y, MADCTL_MY)] {
@@ -444,6 +501,61 @@ impl TftConfig {
         }
         m
     }
+}
+
+/// Two framebuffer pixels (or rows/columns) and the weight, 0..=32, of the
+/// second, that a column or row of the view is made of when smoothing; `i0`
+/// is -1 where the view shows nothing.
+#[derive(Clone, Copy)]
+struct Tap {
+    i0: i16,
+    i1: i16,
+    w: u8,
+}
+
+/// Per column and row of the view how it is made of the framebuffer; what
+/// `Display::refresh` builds before it draws.
+#[derive(Default)]
+struct Maps {
+    /// Framebuffer column / row (or -1) each column / row of the view shows.
+    xmap: Vec<i16>,
+    ymap: Vec<i16>,
+    /// The same with smoothing.
+    xtap: Vec<Tap>,
+    ytap: Vec<Tap>,
+    /// Scratch row of smoothing, one entry per framebuffer pixel along it.
+    line: Vec<u16>,
+    smooth: bool,
+}
+
+/// `a * (32 - w) / 32 + b * w / 32` per channel, on RGB565 - all three
+/// channels with one multiply by spreading them apart in a 32 bit word.
+#[inline(always)]
+fn blend565(a: u16, b: u16, w: u32) -> u16 {
+    const MASK: u32 = 0x07E0_F81F;
+    let (a, b) = (a as u32, b as u32);
+    let (ea, eb) = ((a | a << 16) & MASK, (b | b << 16) & MASK);
+    let r = ((ea * (32 - w) + eb * w) >> 5) & MASK;
+    (r | r >> 16) as u16
+}
+
+/// The taps along one axis of the view: `size` columns or rows, framebuffer
+/// `fb` long, mapped with `(margin, scale, shift)` as `Axis` does, where a
+/// view pixel is the weighted mix of the two framebuffer pixels whose centres
+/// are closest to its own centre.
+fn taps(out: &mut Vec<Tap>, size: usize, fb: i32, (margin, scale, shift): (i32, i32, i32)) {
+    out.clear();
+    out.extend((0..size as i32).map(|d| {
+        let near = shift + (d - margin).div_euclid(scale);
+        if !(0..fb).contains(&near) {
+            return Tap { i0: -1, i1: -1, w: 0 };
+        }
+        let num = 2 * (d - margin) + 1 - scale;
+        let den = 2 * scale;
+        let i0 = shift + num.div_euclid(den);
+        let w = ((num.rem_euclid(den) * 32 + scale) / den).min(32);
+        Tap { i0: i0.clamp(0, fb - 1) as i16, i1: (i0 + 1).clamp(0, fb - 1) as i16, w: w as u8 }
+    }));
 }
 
 /// A rectangle of the panel, end exclusive.
@@ -672,9 +784,7 @@ struct Display {
     /// Hash of each framebuffer row as last drawn, to draw only the rows
     /// that changed.
     row_hashes: Vec<u64>,
-    /// Framebuffer column / row (or -1) of each column / row of the view.
-    xmap: Vec<i16>,
-    ymap: Vec<i16>,
+    maps: Maps,
     /// Two bands of `band_len` bytes: one sent while the other is rendered.
     bands: Box<[u8]>,
     band_len: usize,
@@ -693,8 +803,7 @@ impl Display {
             last_rect: None,
             last_key: None,
             row_hashes: Vec::new(),
-            xmap: Vec::new(),
-            ymap: Vec::new(),
+            maps: Maps::default(),
             bands,
             band_len,
         };
@@ -748,12 +857,21 @@ impl Display {
         let key = view.map_key();
         let fast = view.is_mapped() && !c.flags.test;
 
-        // Per column and row of the view: which framebuffer one it shows.
-        let mut xmap = core::mem::take(&mut self.xmap);
-        let mut ymap = core::mem::take(&mut self.ymap);
-        if fast {
+        // Per column and row of the view: which framebuffer one it shows, or
+        // which ones it is mixed of when smoothing (only where the mapping
+        // scales up).
+        let mut maps = core::mem::take(&mut self.maps);
+        let axes = view.axes();
+        maps.smooth = fast && c.flags.smooth && (axes[0].1 > 1 || axes[1].1 > 1);
+        if maps.smooth {
             let (vw, vh) = c.rotated_size();
             let (fw, fh) = (g.nodem_config.width as i32, g.nodem_config.height as i32);
+            taps(&mut maps.xtap, vw, fw, axes[0]);
+            taps(&mut maps.ytap, vh, fh, axes[1]);
+        } else if fast {
+            let (vw, vh) = c.rotated_size();
+            let (fw, fh) = (g.nodem_config.width as i32, g.nodem_config.height as i32);
+            let (xmap, ymap) = (&mut maps.xmap, &mut maps.ymap);
             let table = |map: &mut Vec<i16>, n: usize, size: i32, f: &dyn Fn(usize) -> i32| {
                 map.clear();
                 map.extend((0..n).map(|d| {
@@ -761,8 +879,8 @@ impl Display {
                     if (0..size).contains(&v) { v as i16 } else { -1 }
                 }));
             };
-            table(&mut xmap, vw, fw, &|d| view.map_x(d));
-            table(&mut ymap, vh, fh, &|d| view.map_y(d));
+            table(xmap, vw, fw, &|d| view.map_x(d));
+            table(ymap, vh, fh, &|d| view.map_y(d));
         }
 
         // The framebuffer rows that differ from what is on the panel.
@@ -775,7 +893,7 @@ impl Display {
 
         let mut drawn = false;
         if redraw_all {
-            self.send_rect(g, &view, fast, &xmap, &ymap, if fast { full } else { content });
+            self.send_rect(g, &view, fast, &mut maps, if fast { full } else { content });
             drawn = true;
         } else if let Some((cx0, cy0, cx1, cy1)) = vrect {
             // Runs of consecutive changed framebuffer rows -> panel rectangles.
@@ -789,11 +907,13 @@ impl Display {
                 while fy < fh && hashes[fy] != self.row_hashes[fy] {
                     fy += 1;
                 }
-                let lo = view.y_span(start as i32).0.max(cy0 as i32);
-                let hi = view.y_span(fy as i32 - 1).1.min(cy1 as i32);
+                // Smoothing mixes in the neighbouring rows, so they change too.
+                let (first, last) = if maps.smooth { (start.saturating_sub(1), (fy + 1).min(fh)) } else { (start, fy) };
+                let lo = view.y_span(first as i32).0.max(cy0 as i32);
+                let hi = view.y_span(last as i32 - 1).1.min(cy1 as i32);
                 if lo < hi {
                     let r = c.panel_rect((cx0, lo as usize, cx1, hi as usize));
-                    self.send_rect(g, &view, fast, &xmap, &ymap, r);
+                    self.send_rect(g, &view, fast, &mut maps, r);
                     drawn = true;
                 }
             }
@@ -802,8 +922,7 @@ impl Display {
         self.last_rect = Some(content);
         self.last_key = Some(key);
         self.row_hashes = hashes;
-        self.xmap = xmap;
-        self.ymap = ymap;
+        self.maps = maps;
         drawn
     }
 
@@ -811,7 +930,7 @@ impl Display {
     /// DMA overlapping the next one's rendering. On a refresh that has to
     /// redraw everything `rect` is the whole panel, or just the content area
     /// when drawn the slow way (an unmapped or test pattern frame).
-    fn send_rect(&mut self, g: &Global, view: &DriverView, fast: bool, xmap: &[i16], ymap: &[i16], rect: Rect) {
+    fn send_rect(&mut self, g: &Global, view: &DriverView, fast: bool, maps: &mut Maps, rect: Rect) {
         let c = self.config;
         let (off_x, off_y) = c.chip.ram_offset(c.width, c.height);
         let (col, row) = (off_x + c.x + rect.x0 as u16, off_y + c.y + rect.y0 as u16);
@@ -838,8 +957,10 @@ impl Display {
         while y < rect.y1 {
             let rows = rows_per_band.min(rect.y1 - y);
             let band = &mut bands[cur][..rows * rw * 2];
-            if fast {
-                c.render_fast(g, xmap, ymap, rect, y, rows, band);
+            if fast && maps.smooth {
+                c.render_smooth(g, maps, rect, y, rows, band);
+            } else if fast {
+                c.render_fast(g, &maps.xmap, &maps.ymap, rect, y, rows, band);
             } else {
                 let mut i = 0;
                 for py in y..y + rows {
