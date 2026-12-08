@@ -15,6 +15,10 @@ pub(crate) const NVS_KEY_CONFIG: &str = "nodem/nodem";
 /// every coordinate well within `nodem_rs`'s `PosX`/`PosY` (`i16`).
 const MAX_DIMENSION: u16 = 1024;
 
+/// An axis of the framebuffer is only halved (see `NodemConfig::halved`) while
+/// it is at least this many pixels, so it never gets smaller than half this.
+const MIN_HALVABLE: u16 = 16;
+
 /// Longest `NodemConfig::to_nvs_string` can get: the geometry plus
 /// `MAX_DEVICES` entries of at most "oled:-32768:-32768:255:255".
 pub(crate) const NVS_VALUE_MAX_LEN: usize = 16 + MAX_DEVICES * 28;
@@ -102,6 +106,51 @@ impl NodemConfig {
     /// Whether the framebuffer itself differs - `devices` aside.
     pub(crate) fn same_geometry(&self, other: &Self) -> bool {
         (self.width, self.height, self.bits_per_pixel) == (other.width, other.height, other.bits_per_pixel)
+    }
+
+    /// This config at half the framebuffer size along each axis that is
+    /// still at least `MIN_HALVABLE` pixels, every device's scale doubled
+    /// (and its offset halved) along it, so the drivers show the same area at
+    /// the same size. `None` if no axis can be halved or a scale would
+    /// overflow.
+    pub(crate) fn halved(&self) -> Option<Self> {
+        let (hx, hy) = (self.width >= MIN_HALVABLE, self.height >= MIN_HALVABLE);
+        if !hx && !hy {
+            return None;
+        }
+        let mut out = *self;
+        if hx {
+            out.width /= 2;
+        }
+        if hy {
+            out.height /= 2;
+        }
+        for device in out.devices.iter_mut().flatten() {
+            if (hx && device.scale_x > 127) || (hy && device.scale_y > 127) {
+                return None;
+            }
+            if hx {
+                device.scale_x *= 2;
+                device.x /= 2;
+            }
+            if hy {
+                device.scale_y *= 2;
+                device.y /= 2;
+            }
+        }
+        Some(out)
+    }
+
+    /// `halved` up to `times` times (as often as it can).
+    pub(crate) fn halved_times(&self, times: u8) -> (Self, u8) {
+        let mut cfg = *self;
+        let mut done = 0;
+        while done < times {
+            let Some(next) = cfg.halved() else { break };
+            cfg = next;
+            done += 1;
+        }
+        (cfg, done)
     }
 
     pub(crate) fn mapping(&self, driver: DriverKind) -> Option<DeviceMapping> {

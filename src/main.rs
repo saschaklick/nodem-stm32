@@ -128,10 +128,19 @@ fn main() -> ! {
     let mut watchdog = IndependentWatchdog::new(dp.IWDG);
     watchdog.start(6000.millis());
 
-    let mut g = Global::new(nodem::read_nodem_config());
+    // The drivers' fixed buffers are allocated before the nodem framebuffer,
+    // which then takes what is left (see `Global::new`). After a panic the
+    // framebuffer starts at its smallest and no pkg is loaded: whatever went
+    // wrong is not repeated, and the port stays reachable to fix it.
+    let safe = last_panic.is_some();
+    let iled_config = iled::read_iled_config();
+    let mut iled = iled::Iled::new(iled_config);
+    let tft_config = tft::read_tft_config();
+    let drivers_reserve = if tft_config.is_some() { tft::BUFFER_BYTES } else { 0 };
+    let mut g = Global::new(nodem::read_nodem_config(), drivers_reserve, safe);
     g.oled_config = oled::read_oled_config();
-    g.iled_config = Some(iled::read_iled_config());
-    g.tft_config = tft::read_tft_config();
+    g.iled_config = Some(iled_config);
+    g.tft_config = tft_config;
     g.runtime.set_vm_interrupt(time::INDEX, Box::new(time::Time));
     g.runtime.set_vm_interrupt(periph::INDEX as usize, Box::new(int_periph::Periph::default()));
     g.runtime.vm_gate = Some(time::gate);
@@ -140,12 +149,13 @@ fn main() -> ! {
     listener.last_panic = last_panic;
     let mut oled = oled::Oled::default();
     let mut tft = tft::Tft::default();
-    let mut iled = iled::Iled::new(g.iled_config.unwrap_or_default());
 
     // The first frame loads nodem-rs's built-in system package; only then
     // can the stored one be loaded on top, and the last page restored.
     g.runtime.run();
-    if pkg::load(&mut g) {
+    if safe {
+        log::warn!("safe mode after a panic: no pkg loaded");
+    } else if pkg::load(&mut g) {
         restore_last_page(&mut g);
     }
 

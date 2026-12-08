@@ -48,6 +48,8 @@ pub struct CommandListener {
     oled_status: OledStatus,
     live_oled_config: Option<OledConfig>,
     live_tft_config: Option<TftConfig>,
+    /// (width, height, halvings) of the framebuffer in use.
+    nodem_in_use: (u16, u16, u8),
     tft_status: TftStatus,
     live_iled_config: Option<IledConfig>,
     free_heap: usize,
@@ -78,6 +80,7 @@ impl CommandListener {
             oled_status: OledStatus::new(),
             live_oled_config: None,
             live_tft_config: None,
+            nodem_in_use: (0, 0, 0),
             tft_status: TftStatus::default(),
             live_iled_config: None,
             free_heap: 0,
@@ -127,6 +130,7 @@ impl CommandListener {
         self.oled_status = g.oled_status.clone();
         self.live_oled_config = g.oled_config;
         self.live_tft_config = g.tft_config;
+        self.nodem_in_use = (g.nodem_config.width, g.nodem_config.height, g.nodem_halvings);
         self.tft_status = g.tft_status;
         self.live_iled_config = g.iled_config;
         self.pkg_size = g.pkg_size;
@@ -291,6 +295,7 @@ impl IControl for CommandListener {
                     let _ = write!(res, "panic,{panic}\r\n");
                 }
 
+                let _ = write!(res, "nodem,{}x{},{}\r\n", self.nodem_in_use.0, self.nodem_in_use.1, self.nodem_in_use.2);
                 let _ = match self.live_oled_config {
                     Some(o) => {
                         let i2c = match &self.oled_status.status {

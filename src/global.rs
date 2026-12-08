@@ -4,7 +4,9 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::fmt;
+use core::ops::{Deref, DerefMut};
 
 use nodem_rs::runtime::Env;
 
@@ -60,6 +62,87 @@ impl fmt::Display for OledStatus {
     }
 }
 
+/// Heap held back from the nodem framebuffer for what is allocated later and
+/// can't be predicted: the runtime's DOM and VM, an uploaded pkg, strings.
+const RUNTIME_RESERVE: usize = 16 * 1024;
+
+/// A framebuffer of a few bytes that needs no heap, so the runtime always has
+/// somewhere to draw and the firmware stays reachable even when the heap has
+/// nothing left to give. Big enough for 8x8 pixels in any pixel format.
+const FALLBACK_LEN: usize = 8 * 8 * 3;
+static mut FALLBACK_FB: [u8; FALLBACK_LEN] = [0; FALLBACK_LEN];
+
+/// `len` zeroed bytes from the heap, `None` instead of an allocation failure
+/// (which would end in a panic and a reset).
+pub fn try_zeroed(len: usize) -> Option<Box<[u8]>> {
+    let mut v: Vec<u8> = Vec::new();
+    v.try_reserve_exact(len).ok()?;
+    v.resize(len, 0);
+    Some(v.into_boxed_slice())
+}
+
+/// The nodem framebuffer's memory.
+pub enum FrameBuffer {
+    Heap(Box<[u8]>),
+    /// `FALLBACK_FB`.
+    Static,
+}
+
+impl Deref for FrameBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Heap(b) => b,
+            // SAFETY: the one `Global` is the only user of `FALLBACK_FB`.
+            Self::Static => unsafe { &*core::ptr::addr_of!(FALLBACK_FB) },
+        }
+    }
+}
+
+impl DerefMut for FrameBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(b) => b,
+            // SAFETY: as above.
+            Self::Static => unsafe { &mut *core::ptr::addr_of_mut!(FALLBACK_FB) },
+        }
+    }
+}
+
+/// The largest framebuffer that fits in the heap, with `reserve` bytes for
+/// the drivers' buffers and `RUNTIME_RESERVE` for the runtime left over: the
+/// `requested` config halved `start_halvings` times (or as far as it goes),
+/// and further as long as it doesn't fit - each halving scales the drivers'
+/// mappings up to match, so the picture stays the same size. At the smallest
+/// size the reserves are given up, and if even that doesn't fit the static
+/// 8x8 fallback is used: the firmware always ends up with a framebuffer.
+/// Returns the effective config, the halvings applied and the memory.
+fn fit_framebuffer(requested: &NodemConfig, start_halvings: u8, reserve: usize) -> (NodemConfig, u8, FrameBuffer) {
+    let (mut cfg, mut halvings) = requested.halved_times(start_halvings);
+    loop {
+        let len = cfg.buffer_len();
+        if len + reserve + RUNTIME_RESERVE <= crate::HEAP.free() {
+            if let Some(b) = try_zeroed(len) {
+                return (cfg, halvings, FrameBuffer::Heap(b));
+            }
+        }
+        match cfg.halved() {
+            Some(next) => {
+                cfg = next;
+                halvings += 1;
+            }
+            None => break,
+        }
+    }
+    if let Some(b) = try_zeroed(cfg.buffer_len()) {
+        return (cfg, halvings, FrameBuffer::Heap(b));
+    }
+    log::error!("no heap for a framebuffer, using the {FALLBACK_LEN} byte fallback");
+    cfg.width = 8;
+    cfg.height = 8;
+    (cfg, halvings, FrameBuffer::Static)
+}
+
 /// Firmware identity, shown in the status overlay.
 pub struct SysStatus;
 
@@ -84,9 +167,16 @@ pub struct Global {
     pub tft_status: TftStatus,
     /// The nodem DOM framebuffer, in the pixel format `nodem_mode` selects.
     /// `runtime`'s `Surface` draws into it.
-    pub display_buffer: Box<[u8]>,
-    /// Its geometry, and which driver shows which part of it.
+    pub display_buffer: FrameBuffer,
+    /// Its geometry, and which driver shows which part of it: what is in use,
+    /// which is `nodem_requested` halved `nodem_halvings` times if the heap
+    /// had no room for more.
     pub nodem_config: NodemConfig,
+    /// The config as it was asked for (and is stored).
+    pub nodem_requested: NodemConfig,
+    pub nodem_halvings: u8,
+    /// Heap the TFT driver holds in buffers right now.
+    pub tft_heap: usize,
     /// Per `DISPLAY_BUFFER_*` consumer: the buffer changed since it last
     /// looked.
     pub display_buffer_dirty: [bool; DISPLAY_BUFFER_CONSUMERS],
@@ -108,8 +198,17 @@ pub struct Global {
 }
 
 impl Global {
-    pub fn new(nodem_config: NodemConfig) -> Box<Self> {
-        let mut display_buffer = vec![0u8; nodem_config.buffer_len()].into_boxed_slice();
+    /// `drivers_reserve` is the heap the output drivers will still need;
+    /// `safe` starts from the smallest framebuffer (after a panic: whatever
+    /// it was, don't do it again, and stay reachable).
+    pub fn new(requested: NodemConfig, drivers_reserve: usize, safe: bool) -> Box<Self> {
+        // Before anything big, so the command port always has its buffer.
+        let command_buf = vec![0u8; COMMAND_BUF_LEN].into_boxed_slice();
+        let (nodem_config, nodem_halvings, mut display_buffer) =
+            fit_framebuffer(&requested, if safe { u8::MAX } else { 0 }, drivers_reserve);
+        if nodem_halvings > 0 {
+            log::warn!("framebuffer reduced to {}", nodem_config.to_nvs_string());
+        }
         // `Surface` keeps a pointer to the buffer; the heap block doesn't
         // move when the `Box` moves into `Global`.
         let runtime = Env::new(&mut display_buffer[..], nodem_config.width, nodem_config.height);
@@ -119,10 +218,13 @@ impl Global {
             tft_status: TftStatus::default(),
             display_buffer,
             nodem_config,
+            nodem_requested: requested,
+            nodem_halvings,
+            tft_heap: 0,
             display_buffer_dirty: [false; DISPLAY_BUFFER_CONSUMERS],
             display_hash: 0,
             runtime,
-            command_buf: vec![0u8; COMMAND_BUF_LEN].into_boxed_slice(),
+            command_buf,
             command_buf_pos: 0,
             iled_config: None,
             oled_config: None,
@@ -132,21 +234,49 @@ impl Global {
         })
     }
 
+    /// Heap the output drivers still need, on top of what they hold.
+    fn drivers_reserve(&self) -> usize {
+        if self.tft_config.is_some() { crate::tft::BUFFER_BYTES.saturating_sub(self.tft_heap) } else { 0 }
+    }
+
+    /// Replaces the framebuffer by the best one that fits for `requested`
+    /// halved at least `halvings` times. The old one is freed first, so its
+    /// memory counts.
+    fn refit_display(&mut self, requested: NodemConfig, halvings: u8) {
+        drop(core::mem::replace(&mut self.display_buffer, FrameBuffer::Static));
+        let (cfg, halvings, mut buffer) = fit_framebuffer(&requested, halvings, self.drivers_reserve());
+        self.runtime.surface.resize(&mut buffer[..], cfg.width, cfg.height);
+        self.display_buffer = buffer;
+        self.nodem_config = cfg;
+        self.nodem_requested = requested;
+        self.nodem_halvings = halvings;
+        self.display_buffer_dirty = [true; DISPLAY_BUFFER_CONSUMERS];
+        log::info!("framebuffer is {}", cfg.to_nvs_string());
+    }
+
     /// Applies a changed `NodemConfig` ("#nodem"): a different size gets a
-    /// new framebuffer, a changed device mapping only needs a redraw.
-    pub fn resize_display(&mut self, nodem_config: NodemConfig) {
-        if nodem_config.same_geometry(&self.nodem_config) {
-            self.nodem_config = nodem_config;
+    /// new framebuffer - smaller than asked for, with the drivers scaled up to
+    /// match, if the heap has no room - a changed device mapping only needs a
+    /// redraw.
+    pub fn resize_display(&mut self, requested: NodemConfig) {
+        if requested.same_geometry(&self.nodem_requested) {
+            self.nodem_config = requested.halved_times(self.nodem_halvings).0;
+            self.nodem_requested = requested;
             self.display_buffer_dirty = [true; DISPLAY_BUFFER_CONSUMERS];
             return;
         }
+        self.refit_display(requested, 0);
+    }
 
-        let mut display_buffer = vec![0u8; nodem_config.buffer_len()].into_boxed_slice();
-        self.runtime.surface.resize(&mut display_buffer[..], nodem_config.width, nodem_config.height);
-        self.display_buffer = display_buffer;
-        self.nodem_config = nodem_config;
-        self.display_buffer_dirty = [true; DISPLAY_BUFFER_CONSUMERS];
-        log::info!("framebuffer resized to {}", nodem_config.to_nvs_string());
+    /// Gives up half the framebuffer resolution to free heap for a driver
+    /// that couldn't get its buffers. Returns whether there was anything to
+    /// give up.
+    pub fn shrink_display(&mut self) -> bool {
+        if self.nodem_config.halved().is_none() {
+            return false;
+        }
+        self.refit_display(self.nodem_requested, self.nodem_halvings + 1);
+        true
     }
 
     /// Flags every output driver for a redraw if the framebuffer (or the

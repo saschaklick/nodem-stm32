@@ -26,13 +26,20 @@ flash. A driver only shows nodem's framebuffer if it is mapped as a device in
   (`ssd1306`, `sh1106`).
 * `#iled,...`: WS2812 chain on SPI1 + DMA.
 * `#tft,<chip>:<w>:<h>:<x>:<y>[:<rotation>[:<flags>[:<brightness>]]]`: colour
-  SPI TFT. Chips: `st7735` (128x160, 128x128, 80x160), `st7789` (240x240,
-  240x320, 135x240, 170x320), `ili9341` (240x320), `st7796` (320x480). The
-  size is the panel's own (portrait) size, `rotation` 0/90/180/270, and
-  `brightness` the backlight in percent. Flags: `i` toggles the inversion,
-  `b` red/blue order, `x` / `y` mirroring, `t` shows a test pattern (colour
-  bars, a border and a red square in the top left corner) instead of nodem's
-  output. An empty `#tft,` disables the display, which is the default.
+  SPI TFT, see below. An empty `#tft,` disables it, which is the default.
+
+### The `#tft` line
+| Field | Meaning |
+|---|---|
+| `chip` | `st7735`, `st7789`, `ili9341` or `st7796` |
+| `w`:`h` | the panel's own (portrait) size: st7735 128x160, 128x128, 80x160; st7789 240x240, 240x320, 135x240, 170x320; ili9341 240x320; st7796 320x480 |
+| `x`:`y` | shift of the picture in the controller's RAM, on top of the chip's usual offset for that size (e.g. `2:1` for a green tab ST7735) |
+| `rotation` | 0, 90, 180 or 270 degrees clockwise (default 0); 90/270 give landscape |
+| `flags` | any of `i` toggle inversion, `b` toggle red/blue order, `x` / `y` mirror, `t` test pattern; empty for none |
+| `brightness` | backlight 0-100 percent (default 100) |
+
+Examples: `#tft,st7789:240:320:0:0:90`, `#tft,st7735:128:160:0:0:90:b:60`. Wrong
+colours are nearly always `i` and/or `b`.
 
 `#cfg` shows the stored settings and `#stat` the live state. The `tft` line of
 `#stat` is `tft,1,<w>x<h>,<frame_ms>,<period_ms>`: how long the last refresh
@@ -43,3 +50,17 @@ these stay at the last values.
 ## Debugging
 With a debug probe attached (`probe-rs run`) a `#reset` leaves the chip halted
 under the probe's control; power-cycle the board to test it.
+
+## Memory
+The heap is small (72 KB), so the buffers are orchestrated. At boot the
+drivers' fixed buffers are allocated first, then the nodem framebuffer takes
+the best fit of what is left, keeping 16 KB for the runtime. If the requested
+`#nodem` size does not fit it is halved (as often as needed) and every
+device mapping is scaled up to match, so the picture keeps its size; `#stat`
+shows the size in use and the number of halvings in its `nodem` line, and
+`#cfg` the size asked for. A driver that cannot get its buffers makes the
+framebuffer give up half its resolution and tries again (the TFT also falls
+back to smaller render bands). With no heap at all a tiny static framebuffer is
+used, so the command port always stays reachable. After a panic the board
+boots in safe mode: smallest framebuffer, no pkg loaded; a normal `#reset`
+then boots as usual.

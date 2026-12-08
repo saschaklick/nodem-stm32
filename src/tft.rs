@@ -25,12 +25,11 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::clock;
 use crate::driver::{DriverKind, DriverView};
-use crate::global::{Global, Rgb, DISPLAY_BUFFER_TFT};
+use crate::global::{try_zeroed, Global, Rgb, DISPLAY_BUFFER_TFT};
 use crate::regs::{self, rd, wr};
 use crate::store;
 
@@ -652,8 +651,11 @@ fn backlight_set(percent: u8) {
 
 /// Minimum time between two refreshes of the panel.
 const MIN_FRAME_INTERVAL_MS: u32 = 0;
-/// Size of each of the two render bands, in bytes.
-const BAND_BYTES: usize = 4096;
+/// Sizes of each of the two render bands, in bytes, from what is tried first;
+/// the smallest still holds a row of the widest supported panel.
+const BAND_SIZES: [usize; 3] = [4096, 2048, 1024];
+/// The most heap the driver holds: two bands of the first size.
+pub(crate) const BUFFER_BYTES: usize = 2 * BAND_SIZES[0];
 
 struct Display {
     config: TftConfig,
@@ -673,12 +675,15 @@ struct Display {
     /// Framebuffer column / row (or -1) of each column / row of the view.
     xmap: Vec<i16>,
     ymap: Vec<i16>,
-    /// Two bands of `BAND_BYTES`: one sent while the other is rendered.
+    /// Two bands of `band_len` bytes: one sent while the other is rendered.
     bands: Box<[u8]>,
+    band_len: usize,
 }
 
 impl Display {
-    fn new(config: TftConfig) -> Self {
+    /// `None` if the heap has not even the smallest bands to give.
+    fn new(config: TftConfig) -> Option<Self> {
+        let (band_len, bands) = BAND_SIZES.iter().find_map(|&n| Some((n, try_zeroed(2 * n)?)))?;
         hw_init(config.chip.max_hz(), config.chip.spi_mode3());
         let mut d = Self {
             config,
@@ -690,11 +695,12 @@ impl Display {
             row_hashes: Vec::new(),
             xmap: Vec::new(),
             ymap: Vec::new(),
-            bands: vec![0u8; 2 * BAND_BYTES].into_boxed_slice(),
+            bands,
+            band_len,
         };
         d.init();
         backlight_set(config.brightness);
-        d
+        Some(d)
     }
 
     /// Hardware reset, then the chip's init sequence.
@@ -823,8 +829,8 @@ impl Display {
         settle();
 
         let rw = rect.x1 - rect.x0;
-        let rows_per_band = (BAND_BYTES / (rw * 2)).max(1);
-        let (first, second) = self.bands.split_at_mut(BAND_BYTES);
+        let rows_per_band = (self.band_len / (rw * 2)).max(1);
+        let (first, second) = self.bands.split_at_mut(self.band_len);
         let bands = [first, second];
 
         let mut y = rect.y0;
@@ -861,6 +867,9 @@ impl Display {
 #[derive(Default)]
 pub struct Tft {
     display: Option<Display>,
+    /// A config that could not get its buffers even after the framebuffer
+    /// gave up all it could: not tried again until the config changes.
+    failed_for: Option<TftConfig>,
 }
 
 impl Tft {
@@ -872,7 +881,27 @@ impl Tft {
             if let Some(mut old) = self.display.take() {
                 old.off();
             }
-            self.display = wanted.map(Display::new);
+            g.tft_heap = 0;
+            self.failed_for = None;
+        }
+
+        if self.display.is_none() && wanted.is_some() && self.failed_for != wanted {
+            let config = wanted.unwrap();
+            // Buffers first: if the heap has none to spare, the nodem
+            // framebuffer gives up half its resolution (the drivers are
+            // scaled up to match) and the driver tries again.
+            loop {
+                if let Some(d) = Display::new(config) {
+                    g.tft_heap = 2 * d.band_len;
+                    self.display = Some(d);
+                    break;
+                }
+                if !g.shrink_display() {
+                    log::error!("tft: no heap for its buffers, disabled");
+                    self.failed_for = wanted;
+                    break;
+                }
+            }
         }
 
         let Some(d) = self.display.as_mut() else { return };
