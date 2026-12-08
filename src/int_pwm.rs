@@ -2,7 +2,8 @@
 //! PB4 (CH1), PB5 (CH2), PB0 (CH3) and PB1 (CH4) - pins 20, 21, 16 and 17 in
 //! the gpio numbering of `int_gpio`.
 
-use nodem_rs::virtmach::{RuntimeError, VMAtom, VirtMach};
+use crate::errors::msg;
+use nodem_rs::virtmach::{RuntimeError, VMAtom, VirtMach, interrupts::periph::NAME};
 
 use crate::int_gpio::Gpio;
 use crate::regs::{self, rd, wr};
@@ -105,7 +106,7 @@ impl Pwm {
             for _ in 0..returns {
                 vm.stack_push(0);
             }
-            vm.error = if matches!(op, 0..=3) { RuntimeError::InterruptError } else { RuntimeError::UnimplementedInterruptFunc };
+            vm.error = if matches!(op, 0..=3) { RuntimeError::InterruptError(NAME, op, msg::PWM_PIN) } else { RuntimeError::UnimplementedInterruptFunc(NAME, op) };
             return;
         };
 
@@ -114,7 +115,7 @@ impl Pwm {
                 let frequency = vm.stack_pop();
                 if frequency <= 0 {
                     vm.stack_push(0);
-                    vm.error = RuntimeError::InterruptError;
+                    vm.error = RuntimeError::InterruptError(NAME, op, msg::FREQUENCY);
                     return;
                 }
                 let reached = self.set_frequency(frequency as u32);
@@ -133,7 +134,7 @@ impl Pwm {
                 let value = vm.stack_pop();
                 let max = if op == 1 { vm.stack_pop() } else { 0 };
                 if !self.active[channel] || value < 0 || (op == 1 && max <= 0) {
-                    vm.error = RuntimeError::InterruptError;
+                    vm.error = RuntimeError::InterruptError(NAME, op, msg::PWM_PIN);
                     return;
                 }
                 self.duty[channel] = if op == 1 {
@@ -147,7 +148,7 @@ impl Pwm {
                 if self.active[channel] {
                     self.disable_channel(channel);
                 } else {
-                    vm.error = RuntimeError::InterruptError;
+                    vm.error = RuntimeError::InterruptError(NAME, op, msg::PWM_PIN);
                 }
             }
         }

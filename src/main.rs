@@ -2,13 +2,14 @@
 //!
 //! Everything talks over the USB serial port: the nodem-rs command protocol
 //! (page/xml/pkg uploads, "#..." admin commands). The nodem DOM is rendered
-//! into a framebuffer that the "oled" (SSD1306/SH1106 on I2C) and "iled"
-//! (WS2812 chain on SPI+DMA) drivers show. No wifi, no cloud.
+//! into a framebuffer that the "oled" (SSD1306/SH1106 on I2C), "tft" (colour
+//! ST77xx/ILI9xxx on SPI) and "iled" (WS2812 chain on SPI+DMA) drivers show. No wifi, no cloud.
 //!
 //! Pins:
 //! * PA11/PA12  USB D-/D+
 //! * PB6/PB7    I2C1 SCL/SDA - the OLED (VM i2c port 0 shares the bus)
 //! * PA7        SPI1 MOSI - iLED data
+//! * PB12-PB15, PA8  SPI2 + CS/DC/RST - the colour TFT (see `tft`)
 //! * PA2/PA3    USART2 TX/RX - VM uart port 1
 //! * PB4/PB5/PB0/PB1  TIM3 CH1-4 - VM pwm
 //! * most others  VM gpio (see `int_gpio`)
@@ -35,6 +36,7 @@ mod bus;
 mod clock;
 mod control;
 mod driver;
+mod errors;
 mod global;
 mod iled;
 mod int_gpio;
@@ -51,6 +53,7 @@ mod regs;
 mod store;
 mod sync;
 mod sys;
+mod tft;
 mod time;
 mod usb;
 
@@ -128,6 +131,7 @@ fn main() -> ! {
     let mut g = Global::new(nodem::read_nodem_config());
     g.oled_config = oled::read_oled_config();
     g.iled_config = Some(iled::read_iled_config());
+    g.tft_config = tft::read_tft_config();
     g.runtime.set_vm_interrupt(time::INDEX, Box::new(time::Time));
     g.runtime.set_vm_interrupt(periph::INDEX as usize, Box::new(int_periph::Periph::default()));
     g.runtime.vm_gate = Some(time::gate);
@@ -135,6 +139,7 @@ fn main() -> ! {
     let mut listener = CommandListener::new();
     listener.last_panic = last_panic;
     let mut oled = oled::Oled::default();
+    let mut tft = tft::Tft::default();
     let mut iled = iled::Iled::new(g.iled_config.unwrap_or_default());
 
     // The first frame loads nodem-rs's built-in system package; only then
@@ -160,6 +165,7 @@ fn main() -> ! {
 
         oled.step(&mut g);
         iled.step(&mut g);
+        tft.step(&mut g);
     }
 }
 
@@ -202,6 +208,9 @@ fn serial_step(g: &mut Global, listener: &mut CommandListener) {
         if let Some(oled_config) = listener.take_oled_config() {
             g.oled_config = oled_config;
         }
+        if let Some(tft_config) = listener.take_tft_config() {
+            g.tft_config = tft_config;
+        }
         if let Some(iled_config) = listener.take_iled_config() {
             g.iled_config = iled_config;
         }
@@ -224,7 +233,8 @@ fn serial_step(g: &mut Global, listener: &mut CommandListener) {
             // Let the reply reach the host first.
             let start = clock::millis();
             while usb::tx_pending() > 0 && clock::millis().wrapping_sub(start) < 200 {}
-            clock::delay_ms(20);
+            usb::disconnect();
+            clock::delay_ms(300);
             sys::reset();
         }
     }

@@ -3,17 +3,18 @@
 //! 16 pins) is exactly one STM32 GPIO port: 0 = A, 1 = B, 2 = C.
 //!
 //! Pins the board itself uses are not available: USB (PA11/PA12), SWD
-//! (PA13/PA14), the iLED data line (PA7), the OLED/I2C bus (PB6/PB7) and the
-//! UART (PA2/PA3). On port C only PC13 - the on-board LED - is usable; PC14
+//! (PA13/PA14), the iLED data line (PA7), the OLED/I2C bus (PB6/PB7), the
+//! UART (PA2/PA3) and the TFT (PB12-PB15, PA8 and PA9). On port C only PC13 - the on-board LED - is usable; PC14
 //! and PC15 carry the RTC crystal.
 
-use nodem_rs::virtmach::{RuntimeError, VMAtom, VirtMach};
+use crate::errors::msg;
+use nodem_rs::virtmach::{RuntimeError, VMAtom, VirtMach, interrupts::periph::NAME};
 
 use crate::regs::{self, rd, wr, GPIO_BASE};
 
 pub const ALLOWED: [u16; 3] = [
-    !((1 << 2) | (1 << 3) | (1 << 7) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14)),
-    !((1 << 6) | (1 << 7)),
+    !((1 << 2) | (1 << 3) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14)),
+    !((1 << 6) | (1 << 7) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15)),
     1 << 13,
 ];
 
@@ -70,16 +71,18 @@ impl Gpio {
             0..=6 => {
                 let pin = vm.stack_pop();
                 let value = if op <= 2 { vm.stack_pop() } else { 0 };
-                let valid = Self::allowed(pin)
-                    && match op {
-                        0 | 1 => (0..=2).contains(&value),
-                        _ => true,
-                    };
-                if !valid {
+                let message = if !Self::allowed(pin) {
+                    Some(msg::PIN_RANGE)
+                } else if op <= 1 && !(0..=2).contains(&value) {
+                    Some(msg::MODE_PULL)
+                } else {
+                    None
+                };
+                if let Some(message) = message {
                     if op == 6 {
                         vm.stack_push(0);
                     }
-                    vm.error = RuntimeError::InterruptError;
+                    vm.error = RuntimeError::InterruptError(NAME, op, message);
                     return;
                 }
                 let pin = pin as u32;
@@ -101,7 +104,7 @@ impl Gpio {
                     if op == 11 {
                         vm.stack_push(0);
                     }
-                    vm.error = RuntimeError::InterruptError;
+                    vm.error = RuntimeError::InterruptError(NAME, op, msg::PORT_RANGE);
                     return;
                 };
                 let bits = mask as u16 & allowed;
@@ -118,7 +121,7 @@ impl Gpio {
                     vm.stack_push(read as VMAtom);
                 }
             }
-            _ => vm.error = RuntimeError::UnimplementedInterruptFunc,
+            _ => vm.error = RuntimeError::UnimplementedInterruptFunc(NAME, op),
         }
     }
 }

@@ -1,0 +1,735 @@
+//! Colour TFT over SPI (ST7735, ST7789, ILI9341, ST7796S), as nodem output
+//! driver "tft".
+//!
+//! These controllers share one protocol: 4-wire SPI with a data/command
+//! line, a window set with CASET/RASET (0x2A/0x2B) and RGB565 pixels
+//! streamed after RAMWR (0x2C). They differ in their init sequence, the
+//! panel's offset into display RAM and the default MADCTL/inversion, which
+//! is what `TftChip` holds.
+//!
+//! Pins (SPI2, transmit only; PB14 is the SPI's unused MISO pin, used as DC):
+//! * PB13  SCK
+//! * PB15  MOSI (SDA/DIN on the panel)
+//! * PB14  DC (data/command)
+//! * PB12  CS (tie low on the panel if it has none; still driven here)
+//! * PA8   RST
+//! * PA9   backlight (BL/BLK), PWM from TIM1 CH2 - `TftConfig::brightness`
+//!
+//! A full frame can't be held as RGB565 (240x240 alone is 115 KB), so a
+//! refresh renders the framebuffer through `DriverView` in bands of a few
+//! rows into two small buffers: one is sent by DMA (DMA1 stream 4) while the
+//! other is rendered. A refresh runs start to finish within one `step`, so
+//! the whole frame always comes from one state of the framebuffer; the USB
+//! port is serviced from an interrupt and is not held up by it.
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+
+use crate::clock;
+use crate::driver::{DriverKind, DriverView};
+use crate::global::{Global, DISPLAY_BUFFER_TFT};
+use crate::regs::{self, rd, wr};
+use crate::store;
+
+pub(crate) const NVS_KEY_CONFIG: &str = "drivers/tft";
+pub(crate) const NVS_VALUE_MAX_LEN: usize = 48;
+
+// --- chips ------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TftChip {
+    St7735,
+    St7789,
+    Ili9341,
+    St7796,
+}
+
+/// MADCTL bits.
+const MADCTL_MY: u8 = 0x80;
+const MADCTL_MX: u8 = 0x40;
+const MADCTL_BGR: u8 = 0x08;
+
+/// One step of an init sequence: command, its data bytes, delay after it.
+type Step = (u8, &'static [u8], u16);
+
+const SWRESET: u8 = 0x01;
+const SLPOUT: u8 = 0x11;
+const NORON: u8 = 0x13;
+const INVOFF: u8 = 0x20;
+const INVON: u8 = 0x21;
+const DISPOFF: u8 = 0x28;
+const DISPON: u8 = 0x29;
+const CASET: u8 = 0x2A;
+const RASET: u8 = 0x2B;
+const RAMWR: u8 = 0x2C;
+const MADCTL: u8 = 0x36;
+const COLMOD: u8 = 0x3A;
+
+// The sequences below leave out MADCTL and the inversion command; `Display::init`
+// sends those, as configured, right after the chip's own steps.
+
+const ST7735_INIT: &[Step] = &[
+    (SWRESET, &[], 150),
+    (SLPOUT, &[], 120),
+    (0xB1, &[0x01, 0x2C, 0x2D], 0),
+    (0xB2, &[0x01, 0x2C, 0x2D], 0),
+    (0xB3, &[0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D], 0),
+    (0xB4, &[0x07], 0),
+    (0xC0, &[0xA2, 0x02, 0x84], 0),
+    (0xC1, &[0xC5], 0),
+    (0xC2, &[0x0A, 0x00], 0),
+    (0xC3, &[0x8A, 0x2A], 0),
+    (0xC4, &[0x8A, 0xEE], 0),
+    (0xC5, &[0x0E], 0),
+    (COLMOD, &[0x05], 0),
+    (0xE0, &[0x02, 0x1C, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2D, 0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10], 0),
+    (0xE1, &[0x03, 0x1D, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10], 0),
+    (NORON, &[], 10),
+];
+
+const ST7789_INIT: &[Step] = &[
+    (SWRESET, &[], 150),
+    (SLPOUT, &[], 120),
+    (COLMOD, &[0x55], 0),
+    (0xB2, &[0x0C, 0x0C, 0x00, 0x33, 0x33], 0),
+    (0xB7, &[0x35], 0),
+    (0xBB, &[0x19], 0),
+    (0xC0, &[0x2C], 0),
+    (0xC2, &[0x01], 0),
+    (0xC3, &[0x12], 0),
+    (0xC4, &[0x20], 0),
+    (0xC6, &[0x0F], 0),
+    (0xD0, &[0xA4, 0xA1], 0),
+    (0xE0, &[0xD0, 0x04, 0x0D, 0x11, 0x13, 0x2B, 0x3F, 0x54, 0x4C, 0x18, 0x0D, 0x0B, 0x1F, 0x23], 0),
+    (0xE1, &[0xD0, 0x04, 0x0C, 0x11, 0x13, 0x2C, 0x3F, 0x44, 0x51, 0x2F, 0x1F, 0x1F, 0x20, 0x23], 0),
+    (NORON, &[], 10),
+];
+
+const ILI9341_INIT: &[Step] = &[
+    (SWRESET, &[], 150),
+    (0xCF, &[0x00, 0xC1, 0x30], 0),
+    (0xED, &[0x64, 0x03, 0x12, 0x81], 0),
+    (0xE8, &[0x85, 0x00, 0x78], 0),
+    (0xCB, &[0x39, 0x2C, 0x00, 0x34, 0x02], 0),
+    (0xF7, &[0x20], 0),
+    (0xEA, &[0x00, 0x00], 0),
+    (0xC0, &[0x23], 0),
+    (0xC1, &[0x10], 0),
+    (0xC5, &[0x3E, 0x28], 0),
+    (0xC7, &[0x86], 0),
+    (COLMOD, &[0x55], 0),
+    (0xB1, &[0x00, 0x18], 0),
+    (0xB6, &[0x08, 0x82, 0x27], 0),
+    (0xF2, &[0x00], 0),
+    (0x26, &[0x01], 0),
+    (0xE0, &[0x0F, 0x31, 0x2B, 0x0C, 0x0E, 0x08, 0x4E, 0xF1, 0x37, 0x07, 0x10, 0x03, 0x0E, 0x09, 0x00], 0),
+    (0xE1, &[0x00, 0x0E, 0x14, 0x03, 0x11, 0x07, 0x31, 0xC1, 0x48, 0x08, 0x0F, 0x0C, 0x31, 0x36, 0x0F], 0),
+    (SLPOUT, &[], 120),
+];
+
+const ST7796_INIT: &[Step] = &[
+    (SWRESET, &[], 150),
+    (SLPOUT, &[], 120),
+    (0xF0, &[0xC3], 0), // command set enable
+    (0xF0, &[0x96], 0),
+    (COLMOD, &[0x55], 0),
+    (0xB4, &[0x01], 0), // 1-dot inversion
+    (0xB6, &[0x80, 0x02, 0x3B], 0),
+    (0xE8, &[0x40, 0x8A, 0x00, 0x00, 0x29, 0x19, 0xA5, 0x33], 0),
+    (0xC1, &[0x06], 0),
+    (0xC2, &[0xA7], 0),
+    (0xC5, &[0x18], 0),
+    (0xE0, &[0xF0, 0x09, 0x0B, 0x06, 0x04, 0x15, 0x2F, 0x54, 0x42, 0x3C, 0x17, 0x14, 0x18, 0x1B], 0),
+    (0xE1, &[0xE0, 0x09, 0x0B, 0x06, 0x04, 0x03, 0x2B, 0x43, 0x42, 0x3B, 0x16, 0x14, 0x17, 0x1B], 0),
+    (0xF0, &[0x3C], 0),
+    (0xF0, &[0x69], 0),
+];
+
+impl TftChip {
+    pub(crate) fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "st7735" => Some(Self::St7735),
+            "st7789" => Some(Self::St7789),
+            "ili9341" => Some(Self::Ili9341),
+            "st7796" => Some(Self::St7796),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::St7735 => "st7735",
+            Self::St7789 => "st7789",
+            Self::Ili9341 => "ili9341",
+            Self::St7796 => "st7796",
+        }
+    }
+
+    /// The panel sizes (native, portrait) the chip is accepted with.
+    fn sizes(self) -> &'static [(u16, u16)] {
+        match self {
+            Self::St7735 => &[(128, 160), (128, 128), (80, 160)],
+            Self::St7789 => &[(240, 240), (240, 320), (135, 240), (170, 320)],
+            Self::Ili9341 => &[(240, 320)],
+            Self::St7796 => &[(320, 480)],
+        }
+    }
+
+    /// The controller's display RAM, in columns x rows.
+    fn ram_size(self) -> (u16, u16) {
+        match self {
+            Self::St7735 => (132, 162),
+            Self::St7789 => (240, 320),
+            Self::Ili9341 => (240, 320),
+            Self::St7796 => (320, 480),
+        }
+    }
+
+    /// Where a panel of this size starts in display RAM.
+    fn ram_offset(self, width: u16, height: u16) -> (u16, u16) {
+        match (self, width, height) {
+            (Self::St7735, 128, 128) => (2, 3),
+            // The usual red/black tab 128x160 starts at 0,0; the green tab at
+            // 2,1 - set that with the config's x/y.
+            (Self::St7735, 80, 160) => (26, 1),
+            (Self::St7789, 135, 240) => (52, 40),
+            (Self::St7789, 170, 320) => (35, 0),
+            _ => (0, 0),
+        }
+    }
+
+    /// MADCTL of the chip's usual panels; `TftFlags` toggle bits of it.
+    fn madctl(self) -> u8 {
+        match self {
+            // Adafruit's black/red tab: MX | MY | BGR.
+            Self::St7735 => MADCTL_MX | MADCTL_MY | MADCTL_BGR,
+            Self::St7789 => 0,
+            Self::Ili9341 | Self::St7796 => MADCTL_MX | MADCTL_BGR,
+        }
+    }
+
+    /// Whether the usual panels need the inversion on.
+    fn inverted(self, width: u16, height: u16) -> bool {
+        self == Self::St7789 || (self == Self::St7735 && (width, height) == (80, 160))
+    }
+
+    /// The SPI clock the chip takes, in Hz (the nearest rate at or below
+    /// `SPI_CLOCK_HZ / 2^n` is used).
+    fn max_hz(self) -> u32 {
+        match self {
+            Self::St7735 => 12_000_000,
+            _ => 24_000_000,
+        }
+    }
+
+    /// Whether the chip is clocked in SPI mode 3 (clock idles high) - the
+    /// ST7789 wants that, notably on modules with no CS pin (CS tied low).
+    fn spi_mode3(self) -> bool {
+        self == Self::St7789
+    }
+
+    fn init_steps(self) -> &'static [Step] {
+        match self {
+            Self::St7735 => ST7735_INIT,
+            Self::St7789 => ST7789_INIT,
+            Self::Ili9341 => ILI9341_INIT,
+            Self::St7796 => ST7796_INIT,
+        }
+    }
+}
+
+// --- config -----------------------------------------------------------------
+
+/// Toggles of the chip's defaults: `i` inversion, `b` red/blue order, `x` / `y`
+/// mirroring along a panel axis. Wrong colours are nearly always `i` and/or
+/// `b`; a mirrored picture `x` / `y`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct TftFlags {
+    pub invert: bool,
+    pub bgr: bool,
+    pub mirror_x: bool,
+    pub mirror_y: bool,
+    /// `t`: show a test pattern (colour bars, a white border, a red square
+    /// in the top left corner) instead of nodem's output.
+    pub test: bool,
+}
+
+impl TftFlags {
+    fn parse(s: &str) -> Result<Self, ()> {
+        let mut f = Self::default();
+        for c in s.chars() {
+            let flag = match c {
+                'i' => &mut f.invert,
+                'b' => &mut f.bgr,
+                'x' => &mut f.mirror_x,
+                'y' => &mut f.mirror_y,
+                't' => &mut f.test,
+                _ => return Err(()),
+            };
+            if core::mem::replace(flag, true) {
+                return Err(());
+            }
+        }
+        Ok(f)
+    }
+
+    fn to_str(self) -> String {
+        let mut s = String::new();
+        for (on, c) in [(self.invert, 'i'), (self.bgr, 'b'), (self.mirror_x, 'x'), (self.mirror_y, 'y'), (self.test, 't')] {
+            if on {
+                s.push(c);
+            }
+        }
+        s
+    }
+}
+
+/// "<chip>:<width>:<height>:<x>:<y>[:<rotation>[:<flags>[:<brightness>]]]", e.g.
+/// "st7789:240:240:0:0" or "st7735:128:160:0:0:90:ib:60". `width`/`height` is
+/// the panel's own (portrait) size, one of the chip's `TftChip::sizes`;
+/// `x`/`y` shift where it starts in the controller's RAM, on top of the
+/// chip's usual offset for that size; `rotation` (0/90/180/270, clockwise,
+/// default 0) turns the output on the panel; `flags` is any of `TftFlags`'s
+/// letters (empty for none); `brightness` is the backlight in percent
+/// (default 100). An empty value or an unknown chip disables the display.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TftConfig {
+    pub chip: TftChip,
+    pub width: u16,
+    pub height: u16,
+    pub x: u16,
+    pub y: u16,
+    pub rotation: u16,
+    pub flags: TftFlags,
+    /// Backlight, 0..=100 percent.
+    pub brightness: u8,
+}
+
+impl TftConfig {
+    /// `Ok(None)` for a disabled display (empty, or not a `TftChip` name);
+    /// `Err(())` for a known chip's value with missing/extra fields, a size
+    /// not in its `TftChip::sizes`, a window that would end past the
+    /// controller's RAM, a bad rotation or unknown flag.
+    pub(crate) fn parse(s: &str) -> Result<Option<Self>, ()> {
+        let mut fields = s.trim().split(':').map(str::trim);
+        let Some(chip) = fields.next().and_then(TftChip::from_name) else {
+            return Ok(None);
+        };
+
+        let mut number = || -> Result<u16, ()> { fields.next().ok_or(())?.parse().map_err(|_| ()) };
+        let (width, height, x, y) = (number()?, number()?, number()?, number()?);
+        let rotation: u16 = match fields.next() {
+            Some(r) => r.parse().map_err(|_| ())?,
+            None => 0,
+        };
+        let flags = match fields.next() {
+            Some(f) => TftFlags::parse(f)?,
+            None => TftFlags::default(),
+        };
+        let brightness: u8 = match fields.next() {
+            Some(b) => b.parse().map_err(|_| ())?,
+            None => 100,
+        };
+        if fields.next().is_some() {
+            return Err(());
+        }
+
+        let (ram_cols, ram_rows) = chip.ram_size();
+        let (off_x, off_y) = chip.ram_offset(width, height);
+        if !chip.sizes().contains(&(width, height))
+            || off_x + x + width > ram_cols
+            || off_y + y + height > ram_rows
+            || ![0, 90, 180, 270].contains(&rotation)
+            || brightness > 100
+        {
+            return Err(());
+        }
+
+        Ok(Some(Self { chip, width, height, x, y, rotation, flags, brightness }))
+    }
+
+    pub(crate) fn to_nvs_string(&self) -> String {
+        let mut s = format!("{}:{}:{}:{}:{}", self.chip.name(), self.width, self.height, self.x, self.y);
+        let flags = self.flags.to_str();
+        if self.rotation != 0 || !flags.is_empty() || self.brightness != 100 {
+            s.push_str(&format!(":{}", self.rotation));
+        }
+        if !flags.is_empty() || self.brightness != 100 {
+            s.push(':');
+            s.push_str(&flags);
+        }
+        if self.brightness != 100 {
+            s.push_str(&format!(":{}", self.brightness));
+        }
+        s
+    }
+
+    /// The panel's size as seen after `rotation`.
+    fn rotated_size(&self) -> (usize, usize) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if self.rotation % 180 == 90 { (h, w) } else { (w, h) }
+    }
+
+    fn view<'a>(&self, g: &'a Global) -> DriverView<'a> {
+        let (w, h) = self.rotated_size();
+        DriverView::new(g, DriverKind::Tft, w, h)
+    }
+
+    /// Panel pixel `(px, py)` as RGB565.
+    #[inline]
+    fn pixel(&self, view: &DriverView, px: usize, py: usize) -> u16 {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (rx, ry) = match self.rotation {
+            90 => (py, w - 1 - px),
+            180 => (w - 1 - px, h - 1 - py),
+            270 => (h - 1 - py, px),
+            _ => (px, py),
+        };
+        if self.flags.test {
+            let (rw, rh) = self.rotated_size();
+            return test_pattern(rx, ry, rw, rh);
+        }
+        match view.rgb(rx, ry) {
+            Some((r, g, b)) => ((r as u16 & 0xF8) << 8) | ((g as u16 & 0xFC) << 3) | (b as u16 >> 3),
+            None => 0,
+        }
+    }
+
+    fn madctl(&self) -> u8 {
+        let mut m = self.chip.madctl();
+        for (on, bit) in [(self.flags.bgr, MADCTL_BGR), (self.flags.mirror_x, MADCTL_MX), (self.flags.mirror_y, MADCTL_MY)] {
+            if on {
+                m ^= bit;
+            }
+        }
+        m
+    }
+}
+
+/// The bring-up test pattern, RGB565: eight colour bars over the top 3/4, a
+/// grey ramp below, a white one pixel border and a red square at the top
+/// left - which shows orientation, mirroring, offsets and the colour order.
+fn test_pattern(x: usize, y: usize, w: usize, h: usize) -> u16 {
+    const BARS: [u16; 8] = [0xFFFF, 0xFFE0, 0x07FF, 0x07E0, 0xF81F, 0xF800, 0x001F, 0x0000];
+    if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+        return 0xFFFF;
+    }
+    if x < 12 && y < 12 {
+        return 0xF800;
+    }
+    if y < h * 3 / 4 {
+        BARS[x * 8 / w]
+    } else {
+        let level = (x * 32 / w) as u16;
+        (level << 11) | ((level * 2) << 5) | level
+    }
+}
+
+/// Reads the stored config; nothing stored (or malformed) leaves the display
+/// disabled, as it takes pins nothing else should be driving.
+pub(crate) fn read_tft_config() -> Option<TftConfig> {
+    let raw = store::get_string(NVS_KEY_CONFIG)?;
+    match TftConfig::parse(&raw) {
+        Ok(config) => config,
+        Err(()) => {
+            log::warn!("malformed '{NVS_KEY_CONFIG}' ('{raw}'), tft disabled");
+            None
+        }
+    }
+}
+
+// --- hardware: SPI2 + DMA1 stream 4 (channel 0 = SPI2_TX) ---------------------
+
+const SPI2: usize = 0x4000_3800;
+const SPI_CR1: usize = SPI2;
+const SPI_CR2: usize = SPI2 + 0x04;
+const SPI_SR: usize = SPI2 + 0x08;
+const SPI_DR: usize = SPI2 + 0x0C;
+const SPI_TXE: u32 = 1 << 1;
+const SPI_BSY: u32 = 1 << 7;
+
+const DMA1: usize = 0x4002_6000;
+const DMA_HISR: usize = DMA1 + 0x04;
+const DMA_HIFCR: usize = DMA1 + 0x0C;
+const S4: usize = DMA1 + 0x10 + 0x18 * 4;
+const S4_CR: usize = S4;
+const S4_NDTR: usize = S4 + 0x04;
+const S4_PAR: usize = S4 + 0x08;
+const S4_M0AR: usize = S4 + 0x0C;
+const S4_FCR: usize = S4 + 0x14;
+/// All stream 4 flags in HISR/HIFCR (FE, DME, TE, HT, TC).
+const S4_FLAGS: u32 = 0b11_1101;
+const S4_TCIF: u32 = 1 << 5;
+
+/// APB1 clock feeding SPI2.
+const SPI_CLOCK_HZ: u32 = 48_000_000;
+
+// (GPIO port: 0 = A, 1 = B; pin)
+const PIN_CS: (usize, u32) = (1, 12);
+const PIN_SCK: (usize, u32) = (1, 13);
+const PIN_DC: (usize, u32) = (1, 14);
+const PIN_MOSI: (usize, u32) = (1, 15);
+const PIN_RST: (usize, u32) = (0, 8);
+
+/// Sets up the pins and SPI2 (transmit only, mode 0 or 3, 8-bit, MSB first)
+/// at the highest rate `<= max_hz`.
+fn hw_init(max_hz: u32, mode3: bool) {
+    regs::modify(regs::RCC_APB1ENR, 0, 1 << 14); // SPI2
+    regs::modify(regs::RCC_AHB1ENR, 0, 1 << 21); // DMA1
+    regs::gpio_alternate(PIN_SCK.0, PIN_SCK.1, 5, false);
+    regs::gpio_alternate(PIN_MOSI.0, PIN_MOSI.1, 5, false);
+    for (port, pin) in [PIN_CS, PIN_DC, PIN_RST] {
+        regs::gpio_output(port, pin);
+    }
+    regs::gpio_write(PIN_CS.0, PIN_CS.1, true);
+    regs::gpio_write(PIN_RST.0, PIN_RST.1, true);
+
+    // BR field n divides by 2 << n (2, 4, ... 256).
+    let br = (0..8u32).find(|&br| SPI_CLOCK_HZ / (2 << br) <= max_hz).unwrap_or(7);
+
+    wr(SPI_CR1, 0);
+    // BIDIMODE | BIDIOE: one-wire, transmit only. SSM | SSI: no NSS pin.
+    wr(SPI_CR1, (1 << 15) | (1 << 14) | (1 << 9) | (1 << 8) | (br << 3) | (1 << 2) | mode3 as u32 * 0b11);
+    wr(SPI_CR2, 1 << 1); // TXDMAE
+    regs::modify(SPI_CR1, 0, 1 << 6); // SPE
+}
+
+/// A short pause (~200 ns at 96 MHz) between edges of CS, DC and the SPI
+/// clock, which the panel's setup and hold times want.
+#[inline(always)]
+fn settle() {
+    cortex_m::asm::delay(20);
+}
+
+fn spi_idle() {
+    while rd(SPI_SR) & SPI_BSY != 0 {}
+}
+
+/// Sends `bytes` with the CPU (commands and their few data bytes).
+fn spi_write(bytes: &[u8]) {
+    for &b in bytes {
+        while rd(SPI_SR) & SPI_TXE == 0 {}
+        // SAFETY: SPI_DR is a valid peripheral register; a byte write sends one frame.
+        unsafe { core::ptr::write_volatile(SPI_DR as *mut u8, b) };
+    }
+    spi_idle();
+}
+
+/// One command with its data bytes, CS held low for it.
+fn command(cmd: u8, data: &[u8]) {
+    regs::gpio_write(PIN_CS.0, PIN_CS.1, false);
+    regs::gpio_write(PIN_DC.0, PIN_DC.1, false);
+    settle();
+    spi_write(&[cmd]);
+    if !data.is_empty() {
+        settle();
+        regs::gpio_write(PIN_DC.0, PIN_DC.1, true);
+        settle();
+        spi_write(data);
+    }
+    settle();
+    regs::gpio_write(PIN_CS.0, PIN_CS.1, true);
+    settle();
+}
+
+/// Starts sending `data` by DMA; it must stay untouched until `dma_wait`.
+fn dma_start(data: &[u8]) {
+    regs::modify(S4_CR, 1, 0);
+    while rd(S4_CR) & 1 != 0 {}
+    wr(DMA_HIFCR, S4_FLAGS);
+    wr(S4_PAR, SPI_DR as u32);
+    wr(S4_M0AR, data.as_ptr() as u32);
+    wr(S4_NDTR, data.len() as u32);
+    wr(S4_FCR, 0);
+    // CHSEL = 0, medium priority, memory increment, memory -> peripheral.
+    wr(S4_CR, (1 << 16) | (1 << 10) | (1 << 6));
+    regs::modify(S4_CR, 0, 1); // EN
+}
+
+/// Waits for the transfer `dma_start` began, and for the SPI to shift out
+/// its last bit.
+fn dma_wait() {
+    if rd(S4_CR) & 1 != 0 {
+        let start = clock::millis();
+        while rd(DMA_HISR) & S4_TCIF == 0 {
+            // 500 ms is far beyond the slowest frame; don't hang on a fault.
+            if clock::millis().wrapping_sub(start) > 500 {
+                break;
+            }
+        }
+        regs::modify(S4_CR, 1, 0);
+        wr(DMA_HIFCR, S4_FLAGS);
+    }
+    spi_idle();
+}
+
+// --- backlight: TIM1 CH2 on PA9 -----------------------------------------------
+
+const TIM1: usize = 0x4001_0000;
+const TIM_CR1: usize = TIM1;
+const TIM_EGR: usize = TIM1 + 0x14;
+const TIM_CCMR1: usize = TIM1 + 0x18;
+const TIM_CCER: usize = TIM1 + 0x20;
+const TIM_PSC: usize = TIM1 + 0x28;
+const TIM_ARR: usize = TIM1 + 0x2C;
+const TIM_CCR2: usize = TIM1 + 0x38;
+const TIM_BDTR: usize = TIM1 + 0x44;
+const PIN_BACKLIGHT: (usize, u32) = (0, 9);
+/// Counts per backlight period: 1 MHz / 1000 = 1 kHz.
+const BACKLIGHT_PERIOD: u32 = 1000;
+
+/// Sets PA9 up as TIM1 CH2, PWM at 1 kHz, `percent` duty.
+fn backlight_set(percent: u8) {
+    regs::modify(regs::RCC_APB2ENR, 0, 1 << 0); // TIM1
+    regs::gpio_alternate(PIN_BACKLIGHT.0, PIN_BACKLIGHT.1, 1, false);
+    wr(TIM_CR1, 0);
+    wr(TIM_PSC, 96 - 1); // APB2 timer clock is 96 MHz
+    wr(TIM_ARR, BACKLIGHT_PERIOD - 1);
+    wr(TIM_CCR2, BACKLIGHT_PERIOD * percent as u32 / 100);
+    wr(TIM_CCMR1, (6 << 12) | (1 << 11)); // OC2M = PWM mode 1, OC2PE
+    wr(TIM_CCER, 1 << 4); // CC2E
+    wr(TIM_BDTR, 1 << 15); // MOE: TIM1 is an advanced timer
+    wr(TIM_EGR, 1); // UG: load the registers
+    wr(TIM_CR1, (1 << 7) | 1); // ARPE | CEN
+}
+
+// --- the output task --------------------------------------------------------
+
+/// Minimum time between two refreshes of the panel.
+const MIN_FRAME_INTERVAL_MS: u32 = 20;
+/// Size of each of the two render bands, in bytes.
+const BAND_BYTES: usize = 4096;
+
+struct Display {
+    config: TftConfig,
+    force: bool,
+    next_pass_at: u32,
+    /// Two bands of `BAND_BYTES`: one sent while the other is rendered.
+    bands: Box<[u8]>,
+}
+
+impl Display {
+    fn new(config: TftConfig) -> Self {
+        hw_init(config.chip.max_hz(), config.chip.spi_mode3());
+        let mut d = Self {
+            config,
+            force: true,
+            next_pass_at: 0,
+            bands: vec![0u8; 2 * BAND_BYTES].into_boxed_slice(),
+        };
+        d.init();
+        backlight_set(config.brightness);
+        d
+    }
+
+    /// Hardware reset, then the chip's init sequence.
+    fn init(&mut self) {
+        let (rst_port, rst_pin) = PIN_RST;
+        regs::gpio_write(rst_port, rst_pin, true);
+        clock::delay_ms(5);
+        regs::gpio_write(rst_port, rst_pin, false);
+        clock::delay_ms(20);
+        regs::gpio_write(rst_port, rst_pin, true);
+        clock::delay_ms(120);
+
+        let chip = self.config.chip;
+        for &(cmd, data, delay_ms) in chip.init_steps() {
+            command(cmd, data);
+            if delay_ms > 0 {
+                clock::delay_ms(delay_ms as u32);
+            }
+        }
+        command(MADCTL, &[self.config.madctl()]);
+        command(if chip.inverted(self.config.width, self.config.height) != self.config.flags.invert { INVON } else { INVOFF }, &[]);
+        command(DISPON, &[]);
+        clock::delay_ms(20);
+        self.force = true;
+    }
+
+    fn off(&mut self) {
+        backlight_set(0);
+        command(DISPOFF, &[]);
+    }
+
+    /// Renders the whole frame and sends it, band by band, and one band's
+    /// DMA overlapping the next one's rendering.
+    fn refresh(&mut self, g: &Global) {
+        let c = self.config;
+        let (w, h) = (c.width as usize, c.height as usize);
+        let (off_x, off_y) = c.chip.ram_offset(c.width, c.height);
+        let (col, row) = (off_x + c.x, off_y + c.y);
+        let (col_end, row_end) = (col + c.width - 1, row + c.height - 1);
+        command(CASET, &[(col >> 8) as u8, col as u8, (col_end >> 8) as u8, col_end as u8]);
+        command(RASET, &[(row >> 8) as u8, row as u8, (row_end >> 8) as u8, row_end as u8]);
+
+        // RAMWR, then pixel data with DC high until CS goes up again.
+        regs::gpio_write(PIN_CS.0, PIN_CS.1, false);
+        regs::gpio_write(PIN_DC.0, PIN_DC.1, false);
+        settle();
+        spi_write(&[RAMWR]);
+        settle();
+        regs::gpio_write(PIN_DC.0, PIN_DC.1, true);
+        settle();
+
+        let view = c.view(g);
+        let rows_per_band = (BAND_BYTES / (w * 2)).max(1);
+        let (first, second) = self.bands.split_at_mut(BAND_BYTES);
+        let bands = [first, second];
+
+        let mut y = 0;
+        let mut cur = 0;
+        while y < h {
+            let rows = rows_per_band.min(h - y);
+            let band = &mut bands[cur][..rows * w * 2];
+            let mut i = 0;
+            for py in y..y + rows {
+                for px in 0..w {
+                    let [hi, lo] = c.pixel(&view, px, py).to_be_bytes();
+                    band[i] = hi;
+                    band[i + 1] = lo;
+                    i += 2;
+                }
+            }
+            dma_wait(); // the previous band, sent while this one was rendered
+            dma_start(band);
+            cur ^= 1;
+            y += rows;
+        }
+        dma_wait();
+        regs::gpio_write(PIN_CS.0, PIN_CS.1, true);
+    }
+}
+
+/// The TFT output task - call `step` from the main loop as often as it goes
+/// round; a refresh (about 10-100 ms depending on the panel) happens within
+/// one call.
+#[derive(Default)]
+pub struct Tft {
+    display: Option<Display>,
+}
+
+impl Tft {
+    pub fn step(&mut self, g: &mut Global) {
+        let wanted = g.tft_config;
+
+        // (Re)configure when the wanted config changed.
+        if self.display.as_ref().map(|d| d.config) != wanted {
+            if let Some(mut old) = self.display.take() {
+                old.off();
+            }
+            self.display = wanted.map(Display::new);
+        }
+
+        let Some(d) = self.display.as_mut() else { return };
+
+        let dirty = g.display_buffer_dirty[DISPLAY_BUFFER_TFT];
+        if (dirty || d.force) && clock::reached(d.next_pass_at) {
+            g.display_buffer_dirty[DISPLAY_BUFFER_TFT] = false;
+            d.force = false;
+            d.refresh(g);
+            d.next_pass_at = clock::millis().wrapping_add(MIN_FRAME_INTERVAL_MS);
+        }
+    }
+}

@@ -82,6 +82,16 @@ pub fn init(usb: USB) {
     unsafe { NVIC::unmask(pac::Interrupt::OTG_FS) };
 }
 
+/// Drops the D+ pull-up (OTG_FS DCTL.SDIS), so the host sees the device
+/// disconnect, and stops servicing the port. Called before a reset: without
+/// it the host may not notice the device went away for the few ms the reset
+/// takes, and never enumerates it again.
+pub fn disconnect() {
+    const OTG_FS_DCTL: usize = 0x5000_0804;
+    NVIC::mask(pac::Interrupt::OTG_FS);
+    crate::regs::modify(OTG_FS_DCTL, 0, 1 << 1); // SDIS
+}
+
 #[interrupt]
 fn OTG_FS() {
     service();

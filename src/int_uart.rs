@@ -11,7 +11,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use critical_section::Mutex;
 use heapless::Deque;
-use nodem_rs::virtmach::{RuntimeError, VMAtom, VirtMach};
+use crate::errors::msg;
+use nodem_rs::virtmach::{RuntimeError, VMAtom, VirtMach, interrupts::periph::NAME};
 use stm32f4xx_hal::pac::{self, interrupt};
 
 use crate::int_periph::{mem_range, string_bytes};
@@ -154,7 +155,7 @@ impl Uart {
             12 => (3, 1), // write_str(port, string, start, length)
             13 => (2, 1), // write_mem(port, address, length)
             _ => {
-                vm.error = RuntimeError::UnimplementedInterruptFunc;
+                vm.error = RuntimeError::UnimplementedInterruptFunc(NAME, op);
                 return;
             }
         };
@@ -162,20 +163,28 @@ impl Uart {
         for slot in a.iter_mut().take(args) {
             *slot = vm.stack_pop() as i32;
         }
-        let fail = |vm: &mut VirtMach| {
+        // Pushes the (zero) return values; the error is set by the caller
+        // or, for `mem_range`/`string_bytes`, by them.
+        let abort = |vm: &mut VirtMach| {
             for _ in 0..returns {
                 vm.stack_push(0);
             }
-            vm.error = RuntimeError::InterruptError;
         };
-        if op != 0 && !Self::ready(port) || op == 0 && port != PORT {
-            return fail(vm);
+        let fail = |vm: &mut VirtMach, message: &'static str| {
+            abort(vm);
+            vm.error = RuntimeError::InterruptError(NAME, op, message);
+        };
+        if op == 0 && port != PORT {
+            return fail(vm, msg::UART_PORT);
+        }
+        if op != 0 && !Self::ready(port) {
+            return fail(vm, if port == PORT { msg::NOT_SETUP_CALLED } else { msg::UART_PORT });
         }
 
         match op {
             0 => {
                 if !Self::setup(a[0] as VMAtom, a[1] as VMAtom) {
-                    vm.error = RuntimeError::InterruptError;
+                    vm.error = RuntimeError::InterruptError(NAME, op, msg::BAUD_CONFIG);
                 }
             }
             1 => vm.stack_push(Self::available().min(VMAtom::MAX as usize) as VMAtom),
@@ -188,13 +197,16 @@ impl Uart {
             }
             4 => vm.stack_push(Self::free().min(VMAtom::MAX as usize) as VMAtom),
             10 | 11 => {
-                if a[1] < 0 || (op == 10 && !(0..=255).contains(&a[0])) {
-                    return fail(vm);
+                if a[1] < 0 {
+                    return fail(vm, msg::NEG_LENGTH);
+                }
+                if op == 10 && !(0..=255).contains(&a[0]) {
+                    return fail(vm, msg::INDEX_RANGE);
                 }
                 let max = (a[1] as usize).min(Self::available());
                 let mut buf = vec![0u8; max];
                 if op == 11 {
-                    let Some(range) = mem_range(vm, a[0], max as i32) else { return fail(vm) };
+                    let Some(range) = mem_range(vm, op, a[0], max as i32) else { return abort(vm) };
                     let n = Self::read(&mut buf);
                     for (cell, byte) in vm.memory[range].iter_mut().zip(&buf[..n]) {
                         *cell = *byte as VMAtom;
@@ -207,11 +219,11 @@ impl Uart {
                 }
             }
             12 => {
-                let Some(bytes) = string_bytes(vm, a[0], a[1], a[2]) else { return fail(vm) };
+                let Some(bytes) = string_bytes(vm, op, a[0], a[1], a[2]) else { return abort(vm) };
                 vm.stack_push(Self::write(&bytes) as VMAtom);
             }
             _ => {
-                let Some(range) = mem_range(vm, a[0], a[1]) else { return fail(vm) };
+                let Some(range) = mem_range(vm, op, a[0], a[1]) else { return abort(vm) };
                 let bytes: Vec<u8> = vm.memory[range].iter().map(|cell| *cell as u8).collect();
                 vm.stack_push(Self::write(&bytes) as VMAtom);
             }

@@ -20,6 +20,7 @@ use crate::iled::{self, IledConfig};
 use crate::nodem::{self, NodemConfig};
 use crate::oled::{self, OledConfig};
 use crate::store;
+use crate::tft::{self, TftConfig};
 
 const LOADER_CHUNK_LEN: usize = 512;
 
@@ -37,6 +38,7 @@ pub struct CommandListener {
     iled_config: Option<Option<IledConfig>>,
     nodem_config: Option<NodemConfig>,
     oled_config: Option<Option<OledConfig>>,
+    tft_config: Option<Option<TftConfig>>,
     /// "#stat" was answered - lets the caller reset its change tracking.
     stat_reported: bool,
     /// A "pkg" upload finished (or "#factory" erased it): reload it.
@@ -45,6 +47,7 @@ pub struct CommandListener {
     // Snapshot for "#stat", see `update_status`.
     oled_status: OledStatus,
     live_oled_config: Option<OledConfig>,
+    live_tft_config: Option<TftConfig>,
     live_iled_config: Option<IledConfig>,
     free_heap: usize,
     pkg_size: usize,
@@ -68,10 +71,12 @@ impl CommandListener {
             iled_config: None,
             nodem_config: None,
             oled_config: None,
+            tft_config: None,
             stat_reported: false,
             pkg_updated: false,
             oled_status: OledStatus::new(),
             live_oled_config: None,
+            live_tft_config: None,
             live_iled_config: None,
             free_heap: 0,
             pkg_size: 0,
@@ -102,6 +107,10 @@ impl CommandListener {
         core::mem::take(&mut self.oled_config)
     }
 
+    pub fn take_tft_config(&mut self) -> Option<Option<TftConfig>> {
+        core::mem::take(&mut self.tft_config)
+    }
+
     pub fn take_stat_reported(&mut self) -> bool {
         core::mem::take(&mut self.stat_reported)
     }
@@ -115,6 +124,7 @@ impl CommandListener {
     pub fn update_status(&mut self, g: &Global) {
         self.oled_status = g.oled_status.clone();
         self.live_oled_config = g.oled_config;
+        self.live_tft_config = g.tft_config;
         self.live_iled_config = g.iled_config;
         self.pkg_size = g.pkg_size;
         self.pkg_meta = if g.pkg_size > 0 {
@@ -187,6 +197,8 @@ impl IControl for CommandListener {
                 self.store(oled::NVS_KEY_CONFIG, &OledConfig::default().to_nvs_string(), 1, oled::NVS_VALUE_MAX_LEN, &mut ret);
                 self.nodem_config = Some(NodemConfig::default());
                 self.oled_config = Some(Some(OledConfig::default()));
+                store::remove(tft::NVS_KEY_CONFIG);
+                self.tft_config = Some(None);
                 self.iled_config = Some(Some(IledConfig::default()));
                 self.invalidate_pkg();
             }
@@ -238,9 +250,26 @@ impl IControl for CommandListener {
                 }
             }
 
+            // "#tft,<chip>:<w>:<h>:<x>:<y>[:<rotation>[:<flags>]]"; an empty
+            // value or unknown chip disables the panel.
+            "tft" => {
+                let value = args.trim();
+                match TftConfig::parse(value) {
+                    Ok(config) => {
+                        let stored = config.map(|c| c.to_nvs_string()).unwrap_or_else(|| String::from(value));
+                        self.store(tft::NVS_KEY_CONFIG, &stored, 0, tft::NVS_VALUE_MAX_LEN, &mut ret);
+                        if ret == Ret::Ok {
+                            self.tft_config = Some(config);
+                        }
+                    }
+                    Err(()) => ret = Ret::MalformedValue,
+                }
+            }
+
             "cfg" => {
                 let _ = self.write_plain(res, iled::NVS_KEY_CONFIG);
                 let _ = self.write_plain(res, oled::NVS_KEY_CONFIG);
+                let _ = self.write_plain(res, tft::NVS_KEY_CONFIG);
                 let _ = self.write_plain(res, nodem::NVS_KEY_CONFIG);
             }
 
@@ -270,6 +299,10 @@ impl IControl for CommandListener {
                         write!(res, "oled,1,{}x{},{i2c}\r\n", o.width, o.height)
                     }
                     None => write!(res, "oled,0,,\r\n"),
+                };
+                let _ = match self.live_tft_config {
+                    Some(t) => write!(res, "tft,1,{}x{}\r\n", t.width, t.height),
+                    None => write!(res, "tft,0,\r\n"),
                 };
                 let _ = match self.live_iled_config {
                     Some(i) => write!(res, "iled,1,{}x{}\r\n", i.width, i.height),

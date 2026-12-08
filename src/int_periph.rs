@@ -5,7 +5,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use nodem_rs::virtmach::{interrupts::{periph, SoftInterrupt}, RuntimeError, VirtMach};
+use crate::errors::msg;
+use nodem_rs::virtmach::{VMAtom, interrupts::{periph:: { self, NAME}, SoftInterrupt}, RuntimeError, VirtMach};
 
 use crate::int_gpio::Gpio;
 use crate::int_i2c::I2c;
@@ -22,7 +23,7 @@ pub struct Periph {
 
 impl SoftInterrupt for Periph {
     fn name(&self) -> &str {
-        periph::NAME
+        NAME
     }
 
     fn call(&mut self, vm: &mut VirtMach) {
@@ -32,16 +33,20 @@ impl SoftInterrupt for Periph {
             periph::PWM..periph::UART => self.pwm.call(vm, op - periph::PWM),
             periph::UART..periph::I2C => self.uart.call(vm, op - periph::UART),
             periph::I2C.. => self.i2c.call(vm, op - periph::I2C),
-            _ => vm.error = RuntimeError::UnimplementedInterruptFunc,
+            _ => vm.error = RuntimeError::UnimplementedInterruptFunc(NAME, op),
         }
     }
 }
 
 /// `length` bytes of string `index` starting at `start` (0-based), sets
-/// `InterruptError` and returns `None` if that doesn't fit.
-pub fn string_bytes(vm: &mut VirtMach, index: i32, start: i32, length: i32) -> Option<Vec<u8>> {
-    if !(0..=255).contains(&index) || start < 0 || length < 0 {
-        vm.error = RuntimeError::InterruptError;
+/// `InterruptError` (for function `op`) and returns `None` if that doesn't fit.
+pub fn string_bytes(vm: &mut VirtMach, op: VMAtom, index: i32, start: i32, length: i32) -> Option<Vec<u8>> {
+    if !(0..=255).contains(&index) {
+        vm.error = RuntimeError::InterruptError(NAME, op, msg::INDEX_RANGE);
+        return None;
+    }
+    if start < 0 || length < 0 {
+        vm.error = RuntimeError::InterruptError(NAME, op, msg::NEG_START_LENGTH);
         return None;
     }
     let total = vm.copy_bin(index as _, &mut []);
@@ -49,7 +54,7 @@ pub fn string_bytes(vm: &mut VirtMach, index: i32, start: i32, length: i32) -> O
         return None;
     }
     if start as usize + length as usize > total {
-        vm.error = RuntimeError::InterruptError;
+        vm.error = RuntimeError::InterruptError(NAME, op, msg::READ_LENGTH);
         return None;
     }
     let mut buf = vec![0u8; total];
@@ -57,10 +62,14 @@ pub fn string_bytes(vm: &mut VirtMach, index: i32, start: i32, length: i32) -> O
     Some(buf[start as usize..(start + length) as usize].to_vec())
 }
 
-/// `length` cells of vm memory from `address`, or `InterruptError`.
-pub fn mem_range(vm: &mut VirtMach, address: i32, length: i32) -> Option<core::ops::Range<usize>> {
-    if address < 0 || length < 0 || address as usize + length as usize > vm.memory.len() {
-        vm.error = RuntimeError::InterruptError;
+/// `length` cells of vm memory from `address`, or `InterruptError` (for function `op`).
+pub fn mem_range(vm: &mut VirtMach, op: VMAtom, address: i32, length: i32) -> Option<core::ops::Range<usize>> {
+    if address < 0 || length < 0 {
+        vm.error = RuntimeError::InterruptError(NAME, op, msg::NEG_START_LENGTH);
+        return None;
+    }
+    if address as usize + length as usize > vm.memory.len() {
+        vm.error = RuntimeError::InterruptError(NAME, op, msg::READ_LENGTH);
         return None;
     }
     Some(address as usize..(address + length) as usize)

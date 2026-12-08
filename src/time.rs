@@ -13,8 +13,9 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use nodem_rs::virtmach::{self, RuntimeError, VirtMach, VMAtom, Runtime, interrupts::SoftInterrupt};
-
+ 
 use crate::clock::{self, reached};
+use crate::time::virtmach::interrupts::time;
 
 fn now() -> u32 {
     clock::millis()
@@ -38,7 +39,7 @@ pub const INDEX: usize = virtmach::interrupts::time::INDEX as usize;
 fn interval(vm: &mut VirtMach) -> Option<u32> {
     let (seconds, milliseconds) = (vm.stack_pop(), vm.stack_pop());
     if seconds < 0 || milliseconds < 0 {
-        vm.error = RuntimeError::InterruptError;
+        vm.error = RuntimeError::InterruptError(time::NAME, 1, virtmach::msg::INTERVAL);
         return None;
     }
     Some(seconds as u32 * 1000 + milliseconds as u32)
@@ -56,7 +57,8 @@ impl SoftInterrupt for Time {
     }
 
     fn call(&mut self, vm: &mut VirtMach) {
-        match vm.stack_pop() {
+        let op = vm.stack_pop();
+        match op {
             0 => {
                 if let Some(ms) = interval(vm) {
                     sleep_until(vm, now().wrapping_add(ms));
@@ -92,7 +94,7 @@ impl SoftInterrupt for Time {
                     vm.stack_push(0);
                 }
             }
-            _ => vm.error = RuntimeError::UnimplementedInterruptFunc,
+            _ => vm.error = RuntimeError::UnimplementedInterruptFunc(time::NAME, op),
         }
     }
 }

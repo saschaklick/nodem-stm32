@@ -35,6 +35,19 @@ pub const GPIO_BSRR: usize = 0x18;
 pub const GPIO_AFRL: usize = 0x20;
 pub const GPIO_AFRH: usize = 0x24;
 
+/// Switches `pin` of GPIO port `port` to a push-pull, high speed output.
+pub fn gpio_output(port: usize, pin: u32) {
+    let base = GPIO_BASE[port];
+    modify(RCC_AHB1ENR, 0, 1 << port);
+    modify(base + GPIO_OTYPER, 1 << pin, 0);
+    modify(base + GPIO_OSPEEDR, 3 << (pin * 2), 3 << (pin * 2));
+    modify(base + GPIO_MODER, 3 << (pin * 2), 1 << (pin * 2));
+}
+
+pub fn gpio_write(port: usize, pin: u32, high: bool) {
+    wr(GPIO_BASE[port] + GPIO_BSRR, 1 << (if high { pin } else { pin + 16 }));
+}
+
 /// Switches `pin` (0..=15) of GPIO port `port` (0 = A, 1 = B, 2 = C) to
 /// alternate function `af`, push-pull, high speed.
 pub fn gpio_alternate(port: usize, pin: u32, af: u32, open_drain: bool) {

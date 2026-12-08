@@ -12,16 +12,18 @@ use crate::clock;
 use crate::iled::IledConfig;
 use crate::nodem::NodemConfig;
 use crate::oled::OledConfig;
+use crate::tft::TftConfig;
 
 /// Size of the buffer an incoming command line is assembled in.
 pub const COMMAND_BUF_LEN: usize = 1024;
 
-/// Every output driver (`oled`, `iled`) that mirrors the framebuffer keeps
+/// Every output driver (`oled`, `iled`, `tft`) that mirrors the framebuffer keeps
 /// its own "needs redrawing" flag in `Global::display_buffer_dirty`, so one
 /// driver clearing its flag never starves another.
-pub const DISPLAY_BUFFER_CONSUMERS: usize = 2;
+pub const DISPLAY_BUFFER_CONSUMERS: usize = 3;
 pub const DISPLAY_BUFFER_OLED: usize = 0;
 pub const DISPLAY_BUFFER_ILED: usize = 1;
+pub const DISPLAY_BUFFER_TFT: usize = 2;
 
 /// What the OLED driver reports, for "#stat".
 #[derive(Clone, PartialEq)]
@@ -86,6 +88,8 @@ pub struct Global {
     pub iled_config: Option<IledConfig>,
     /// `None`: OLED disabled.
     pub oled_config: Option<OledConfig>,
+    /// `None`: TFT disabled.
+    pub tft_config: Option<TftConfig>,
     /// A "pkg" upload finished: load it on the next frame.
     pub pkg_reload: bool,
     /// Size of the loaded pkg in bytes, 0 if none.
@@ -110,6 +114,7 @@ impl Global {
             command_buf_pos: 0,
             iled_config: None,
             oled_config: None,
+            tft_config: None,
             pkg_reload: false,
             pkg_size: 0,
         })

@@ -423,6 +423,10 @@ struct Display {
     force: bool,
     next_pass_at: u32,
     prep: Vec<u8>,
+    /// Snapshot of the whole frame (`area.cols` bytes per page, pages one
+    /// after another), taken when a pass starts, so every page of a pass
+    /// comes from the same frame even if the VM redraws meanwhile.
+    frame: [u8; MAX_COLS * MAX_SEGMENTS],
 }
 
 impl Display {
@@ -437,6 +441,7 @@ impl Display {
             force: true,
             next_pass_at: 0,
             prep: Vec::with_capacity(16 + MAX_COLS),
+            frame: [0; MAX_COLS * MAX_SEGMENTS],
         }
     }
 
@@ -456,20 +461,30 @@ impl Display {
         let _ = write(&self.prep);
     }
 
-    /// Builds the header + column bytes of one page into `prep`.
-    fn prepare(&mut self, page: u8, g: &Global) {
+    /// Renders every page of the current frame into `frame`.
+    fn snapshot(&mut self, g: &Global) {
+        let view = self.config.view(g);
+        let cols = self.area.cols as usize;
+        for page in 0..self.area.pages as usize {
+            let row = page * 8;
+            for col in 0..cols {
+                let mut byte = 0u8;
+                for b in 0..8 {
+                    byte |= (self.config.pixel(&view, col, row + b) as u8) << b;
+                }
+                self.frame[page * cols + col] = byte;
+            }
+        }
+    }
+
+    /// Builds the header + column bytes of one page into `prep`, from the
+    /// snapshot.
+    fn prepare(&mut self, page: u8) {
         self.prep.clear();
         self.config.chip.segment_header(&self.area, page, &mut self.prep);
-
-        let view = self.config.view(g);
-        let row = page as usize * 8;
-        for col in 0..self.area.cols as usize {
-            let mut byte = 0u8;
-            for b in 0..8 {
-                byte |= (self.config.pixel(&view, col, row + b) as u8) << b;
-            }
-            self.prep.push(byte);
-        }
+        let cols = self.area.cols as usize;
+        let start = page as usize * cols;
+        self.prep.extend_from_slice(&self.frame[start..start + cols]);
     }
 
     /// Does one unit of work: sends one changed page, or skips over
@@ -480,6 +495,7 @@ impl Display {
             if (dirty || self.force) && clock::reached(self.next_pass_at) {
                 g.display_buffer_dirty[DISPLAY_BUFFER_OLED] = false;
                 self.force = false;
+                self.snapshot(g);
                 self.page = Some(0);
             }
             return Ok(());
@@ -491,7 +507,7 @@ impl Display {
             return Ok(());
         }
 
-        self.prepare(page, g);
+        self.prepare(page);
         let h = hash(&self.prep);
         if self.sent[page as usize] != Some(h) {
             if write(&self.prep).is_err() {

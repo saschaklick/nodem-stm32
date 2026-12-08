@@ -13,6 +13,7 @@ pub const MAX_DEVICES: usize = 4;
 pub enum DriverKind {
     Iled,
     Oled,
+    Tft,
 }
 
 impl DriverKind {
@@ -20,6 +21,7 @@ impl DriverKind {
         match s {
             "iled" => Some(Self::Iled),
             "oled" => Some(Self::Oled),
+            "tft" => Some(Self::Tft),
             _ => None,
         }
     }
@@ -28,6 +30,7 @@ impl DriverKind {
         match self {
             Self::Iled => "iled",
             Self::Oled => "oled",
+            Self::Tft => "tft",
         }
     }
 }
