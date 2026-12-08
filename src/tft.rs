@@ -420,7 +420,7 @@ impl TftConfig {
                 for $row in y..y + rows {
                     for $col in rect.x0..rect.x1 {
                         let (fx, fy) = ($fx, $fy);
-                        let v = if fx < 0 || fy < 0 { 0 } else { rgb565(g.display_rgb(fx as i32, fy as i32)) };
+                        let v = if fx < 0 || fy < 0 { 0 } else { g.display_rgb565(fx as i32, fy as i32) };
                         band[i] = (v >> 8) as u8;
                         band[i + 1] = v as u8;
                         i += 2;

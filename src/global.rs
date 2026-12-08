@@ -171,6 +171,42 @@ impl Global {
         let i = y as usize * self.nodem_config.width as usize + x as usize;
         pixel_rgb(&self.display_buffer, i)
     }
+
+    /// Like `display_rgb`, but as RGB565 (`BLACK`, 0, outside the
+    /// framebuffer), converted straight from the framebuffer's format.
+    #[inline]
+    pub fn display_rgb565(&self, x: i32, y: i32) -> u16 {
+        if x < 0 || y < 0 || x >= self.nodem_config.width as i32 || y >= self.nodem_config.height as i32 {
+            return 0;
+        }
+        let i = y as usize * self.nodem_config.width as usize + x as usize;
+        pixel_rgb565(&self.display_buffer, i)
+    }
+}
+
+/// `pixel_rgb` as RGB565, with no detour through 8-bit channels where the
+/// framebuffer format allows it.
+#[cfg(nodem_mode = "rgb555")]
+#[inline]
+fn pixel_rgb565(buf: &[u8], i: usize) -> u16 {
+    let Some(&[lo, hi]) = buf.get(i * 2..).and_then(|b| b.first_chunk::<2>()) else { return 0 };
+    let c = lo as u16 | (hi as u16) << 8;
+    // 0rrrrrgggggbbbbb -> rrrrrggggggbbbbb, the green's top bit repeated
+    ((c & 0x7C00) << 1) | ((c & 0x03E0) << 1) | ((c >> 4) & 0x20) | (c & 0x1F)
+}
+
+#[cfg(nodem_mode = "rgb565")]
+#[inline]
+fn pixel_rgb565(buf: &[u8], i: usize) -> u16 {
+    let Some(&[lo, hi]) = buf.get(i * 2..).and_then(|b| b.first_chunk::<2>()) else { return 0 };
+    lo as u16 | (hi as u16) << 8
+}
+
+#[cfg(not(any(nodem_mode = "rgb555", nodem_mode = "rgb565")))]
+#[inline]
+fn pixel_rgb565(buf: &[u8], i: usize) -> u16 {
+    let (r, g, b) = pixel_rgb(buf, i);
+    ((r as u16 & 0xF8) << 8) | ((g as u16 & 0xFC) << 3) | (b as u16 >> 3)
 }
 
 /// 8-bit red, green, blue.
