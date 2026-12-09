@@ -574,7 +574,17 @@ impl Oled {
             return;
         }
 
-        if d.step_page(g).is_err() {
+        // While the TFT is active its refreshes block the loop for tens of
+        // ms, so a pass spread over several steps would be interleaved with
+        // them and the panel would show the update sweeping down the screen
+        // (tearing). Send the whole pass back to back instead.
+        let burst = g.tft_config.is_some();
+        let mut result = d.step_page(g);
+        while burst && result.is_ok() && d.page.is_some() {
+            result = d.step_page(g);
+        }
+
+        if result.is_err() {
             log::error!("oled: {MAX_ATTEMPTS} failed writes in a row, reinitializing");
             g.oled_status.reinits += 1;
             d.page = None;
